@@ -172,6 +172,10 @@ pool.connect((err, client, release) => {
     runSchema(DOOR_WARRANTY_SCHEMA)
       .then(() => console.log('✅ Door part warranty columns ready'))
       .catch(e => console.error('❌ Could not add door part warranty columns:', e.message));
+    // Next Service Due on the physical asset tables (also in migrations/009).
+    runSchema(SERVICE_DUE_SCHEMA)
+      .then(() => console.log('✅ Next service due columns ready'))
+      .catch(e => console.error('❌ Could not add next service due columns:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -712,7 +716,7 @@ app.get('/api/cameras', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM cameras WHERE client_id = $1 ORDER BY zone, name' : 'SELECT * FROM cameras ORDER BY zone, name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) {
     res.json([]);
   }
@@ -728,7 +732,43 @@ function formatMac(v) {
   return hex.length === 12 ? hex.toUpperCase().match(/../g).join(':') : s;
 }
 
-app.put('/api/cameras/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+// Next Service Due (preventive maintenance). Clients can see it; only staff
+// (admin, technician) can change it. This runs after blockAssetEdit and reads
+// the field from staff requests only, so a client's value is ignored even if
+// sent. Empty clears it; anything else must be a readable date.
+function readNextServiceDue(req, res, next) {
+  req.nextServiceDue = undefined;
+  const isStaff = req.user.role === 'admin' || req.user.role === 'technician';
+  if (isStaff && req.body && Object.prototype.hasOwnProperty.call(req.body, 'next_service_due')) {
+    const v = req.body.next_service_due;
+    if (v === null || String(v).trim() === '') req.nextServiceDue = null;
+    else {
+      req.nextServiceDue = parseExpiryDate(v);
+      if (!req.nextServiceDue) return res.status(400).json({ error: 'Next Service Due must be a date (YYYY-MM-DD)' });
+    }
+  }
+  next();
+}
+
+async function saveNextServiceDue(req, table, id, clientId) {
+  if (req.nextServiceDue === undefined) return;
+  await pool.query(`UPDATE ${table} SET next_service_due=$1 WHERE id=$2${clientId ? ' AND client_id=$3' : ''}`,
+    clientId ? [req.nextServiceDue, id, clientId] : [req.nextServiceDue, id]);
+}
+
+// next_service_due goes out as YYYY-MM-DD (null if not set).
+function withServiceDue(rows) {
+  rows.forEach(r => { if ('next_service_due' in r) r.next_service_due = exportDate(r.next_service_due) || null; });
+  return rows;
+}
+
+// A valid next_service_due on an imported row, or null to take the default.
+function importServiceDue(row) {
+  return row.next_service_due ? parseExpiryDate(row.next_service_due) : null;
+}
+const SERVICE_DUE_DEFAULT_SQL = "(CURRENT_DATE + INTERVAL '3 months')::date";
+
+app.put('/api/cameras/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, comments, name, zone, model, manufacturer, resolution, archiver, ip_address, mac_address, warranty, date_cleaned } = req.body;
@@ -750,6 +790,7 @@ app.put('/api/cameras/:id', authMiddleware, blockAssetEdit, async (req, res) => 
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
+    await saveNextServiceDue(req, 'cameras', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Camera ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -780,7 +821,7 @@ app.get('/api/cameras/export', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM cameras WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM cameras ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    res.json(withServiceDue(result.rows));
   } catch (err) { res.json([]); }
 });
 
@@ -793,8 +834,8 @@ app.post('/api/import/cameras', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(cameras, res);
     if (!clientIds) return;
     for (const [idx, cam] of cameras.entries()) {
-      await pool.query(`INSERT INTO cameras (client_id,name,zone,status,comments,model,manufacturer,resolution,archiver,ip_address,mac_address,warranty,date_cleaned) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-        [clientIds[idx],cam.name||'',cam.zone||'',cam.status||'Working',cam.comments||'',cam.model||'',cam.manufacturer||'',cam.resolution||'',cam.archiver||'',cam.ip_address||'',formatMac(cam.mac_address)||'',cam.warranty||null,cam.date_cleaned||null]);
+      await pool.query(`INSERT INTO cameras (client_id,name,zone,status,comments,model,manufacturer,resolution,archiver,ip_address,mac_address,warranty,date_cleaned,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx],cam.name||'',cam.zone||'',cam.status||'Working',cam.comments||'',cam.model||'',cam.manufacturer||'',cam.resolution||'',cam.archiver||'',cam.ip_address||'',formatMac(cam.mac_address)||'',cam.warranty||null,cam.date_cleaned||null,importServiceDue(cam)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(cameras);
@@ -812,10 +853,10 @@ app.post('/api/import/doors', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(doors, res);
     if (!clientIds) return;
     for (const [idx, door] of doors.entries()) {
-      await pool.query(`INSERT INTO doors (client_id,name,zone,status,tech,reader,lock_type,ip_address,controller_type,door_swing,access_type,anti_passback,install_date,controller_warranty_expiry,reader_warranty_expiry,lock_warranty_expiry,comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+      await pool.query(`INSERT INTO doors (client_id,name,zone,status,tech,reader,lock_type,ip_address,controller_type,door_swing,access_type,anti_passback,install_date,controller_warranty_expiry,reader_warranty_expiry,lock_warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
         [clientIds[idx], door.name||'', door.zone||door.site||'', door.status||'Online', door.tech||'', door.reader||'', door.lock_type||'', door.ip_address||'', door.controller_type||'', door.door_swing||'', door.access_type||'', door.anti_passback||'', door.install_date||null,
           // An old-style warranty_expiry column fills any part not given.
-          door.controller_warranty_expiry||door.warranty_expiry||null, door.reader_warranty_expiry||door.warranty_expiry||null, door.lock_warranty_expiry||door.warranty_expiry||null, door.comments||'']);
+          door.controller_warranty_expiry||door.warranty_expiry||null, door.reader_warranty_expiry||door.warranty_expiry||null, door.lock_warranty_expiry||door.warranty_expiry||null, door.comments||'',importServiceDue(door)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(doors);
@@ -833,8 +874,8 @@ app.post('/api/import/servers', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(servers, res);
     if (!clientIds) return;
     for (const [idx, srv] of servers.entries()) {
-      await pool.query(`INSERT INTO servers (client_id,name,zone,status,make,model,capacity,used,health,apps,serial,warranty_expiry,comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-        [clientIds[idx],srv.name||srv.serial||'',srv.zone||srv.location||'',srv.status||'Online',srv.make||'',srv.model||'',srv.capacity||'',srv.used||'',srv.health||'',srv.apps||'',srv.serial||'',srv.warranty_expiry||null,srv.comments||'']);
+      await pool.query(`INSERT INTO servers (client_id,name,zone,status,make,model,capacity,used,health,apps,serial,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx],srv.name||srv.serial||'',srv.zone||srv.location||'',srv.status||'Online',srv.make||'',srv.model||'',srv.capacity||'',srv.used||'',srv.health||'',srv.apps||'',srv.serial||'',srv.warranty_expiry||null,srv.comments||'',importServiceDue(srv)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(servers);
@@ -852,8 +893,8 @@ app.post('/api/import/switches', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(switches, res);
     if (!clientIds) return;
     for (const [idx, sw] of switches.entries()) {
-      await pool.query(`INSERT INTO switches (client_id,name,zone,status,model,firmware,ip_address,mac_address,warranty_expiry,comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [clientIds[idx],sw.name||'',sw.zone||sw.location||'',sw.status||'Online',sw.model||'',sw.firmware||'',sw.ip_address||'',formatMac(sw.mac)||'',sw.warranty_expiry||null,sw.comments||'']);
+      await pool.query(`INSERT INTO switches (client_id,name,zone,status,model,firmware,ip_address,mac_address,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx],sw.name||'',sw.zone||sw.location||'',sw.status||'Online',sw.model||'',sw.firmware||'',sw.ip_address||'',formatMac(sw.mac)||'',sw.warranty_expiry||null,sw.comments||'',importServiceDue(sw)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(switches);
@@ -890,8 +931,8 @@ app.post('/api/import/stations', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(stations, res);
     if (!clientIds) return;
     for (const [idx, s] of stations.entries()) {
-      await pool.query(`INSERT INTO stations (client_id,name,zone,status,make,model,apps,ip_address,install_date,warranty_expiry) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [clientIds[idx], s.name||'', s.zone||'', s.status||'Online', s.make||'', s.model||'', s.apps||'', s.ip_address||'', s.install_date||null, s.warranty_expiry||null]);
+      await pool.query(`INSERT INTO stations (client_id,name,zone,status,make,model,apps,ip_address,install_date,warranty_expiry,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx], s.name||'', s.zone||'', s.status||'Online', s.make||'', s.model||'', s.apps||'', s.ip_address||'', s.install_date||null, s.warranty_expiry||null,importServiceDue(s)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(stations);
@@ -909,8 +950,8 @@ app.post('/api/import/monitors', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(monitors, res);
     if (!clientIds) return;
     for (const [idx, m] of monitors.entries()) {
-      await pool.query(`INSERT INTO monitors (client_id,name,zone,status,make,model,size,install_date,warranty_expiry) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [clientIds[idx], m.name||'', m.zone||'', m.status||'Online', m.make||'', m.model||'', m.size||'', m.install_date||null, m.warranty_expiry||null]);
+      await pool.query(`INSERT INTO monitors (client_id,name,zone,status,make,model,size,install_date,warranty_expiry,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx], m.name||'', m.zone||'', m.status||'Online', m.make||'', m.model||'', m.size||'', m.install_date||null, m.warranty_expiry||null,importServiceDue(m)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(monitors);
@@ -928,8 +969,8 @@ app.post('/api/import/intrusion', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(points, res);
     if (!clientIds) return;
     for (const [idx, i] of points.entries()) {
-      await pool.query(`INSERT INTO intrusion (client_id,name,zone,status,module,sensor_type,ip_address,warranty_expiry,comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [clientIds[idx], i.name||'', i.zone||'', i.status||'Online', i.module||'', i.sensor_type||'', i.ip_address||'', i.warranty_expiry||null, i.comments||'']);
+      await pool.query(`INSERT INTO intrusion (client_id,name,zone,status,module,sensor_type,ip_address,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx], i.name||'', i.zone||'', i.status||'Online', i.module||'', i.sensor_type||'', i.ip_address||'', i.warranty_expiry||null, i.comments||'',importServiceDue(i)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(points);
@@ -947,8 +988,8 @@ app.post('/api/import/storage', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(devices, res);
     if (!clientIds) return;
     for (const [idx, s] of devices.entries()) {
-      await pool.query(`INSERT INTO storage (client_id,name,zone,status,type,make,model,capacity,used,serial,warranty_expiry,comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-        [clientIds[idx], s.name||'', s.zone||'', s.status||'Online', s.type||'', s.make||'', s.model||'', s.capacity||'', s.used||'', s.serial||'', s.warranty_expiry||null, s.comments||'']);
+      await pool.query(`INSERT INTO storage (client_id,name,zone,status,type,make,model,capacity,used,serial,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE($13::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+        [clientIds[idx], s.name||'', s.zone||'', s.status||'Online', s.type||'', s.make||'', s.model||'', s.capacity||'', s.used||'', s.serial||'', s.warranty_expiry||null, s.comments||'',importServiceDue(s)]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(devices);
@@ -968,11 +1009,11 @@ app.get('/api/doors', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM doors WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM doors ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/doors/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/doors/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, comments, name, zone, tech, reader, lock_type, ip_address, controller_type, door_swing, access_type, anti_passback, install_date, controller_warranty_expiry, reader_warranty_expiry, lock_warranty_expiry } = req.body;
@@ -991,6 +1032,7 @@ app.put('/api/doors/:id', authMiddleware, blockAssetEdit, async (req, res) => {
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
+    await saveNextServiceDue(req, 'doors', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Door ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1007,11 +1049,11 @@ app.get('/api/servers', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM servers WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM servers ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/servers/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/servers/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, comments, name, zone, make, model, capacity, used, health, apps, serial, warranty_expiry } = req.body;
@@ -1034,6 +1076,7 @@ app.put('/api/servers/:id', authMiddleware, blockAssetEdit, async (req, res) => 
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
+    await saveNextServiceDue(req, 'servers', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Server ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1050,11 +1093,11 @@ app.get('/api/storage', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM storage WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM storage ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/storage/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/storage/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, comments, name, zone, type, make, model, capacity, used, serial, warranty_expiry } = req.body;
@@ -1077,6 +1120,7 @@ app.put('/api/storage/:id', authMiddleware, blockAssetEdit, async (req, res) => 
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
+    await saveNextServiceDue(req, 'storage', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Storage device ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1093,11 +1137,11 @@ app.get('/api/switches', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM switches WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM switches ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/switches/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/switches/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, comments, name, zone, model, firmware, ip_address, mac, warranty_expiry } = req.body;
@@ -1116,6 +1160,7 @@ app.put('/api/switches/:id', authMiddleware, blockAssetEdit, async (req, res) =>
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
+    await saveNextServiceDue(req, 'switches', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Switch ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1147,11 +1192,11 @@ app.get('/api/intrusion', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM intrusion WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM intrusion ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/intrusion/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/intrusion/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, comments, name, zone, module, sensor_type, ip_address, warranty_expiry } = req.body;
@@ -1174,6 +1219,7 @@ app.put('/api/intrusion/:id', authMiddleware, blockAssetEdit, async (req, res) =
       params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
     }
     await pool.query(query, params);
+    await saveNextServiceDue(req, 'intrusion', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Intrusion point ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1189,22 +1235,22 @@ app.put('/api/intrusion/:id', authMiddleware, blockAssetEdit, async (req, res) =
 // URL itself with an Authorization header returns the CSV directly. Rows are
 // scoped exactly like the matching list route; staff may add ?client_id=.
 const EXPORT_TYPES = {
-  cameras: { table: 'cameras', order: 'zone, name', zoned: true, columns: ['name','zone','status','comments','model','manufacturer','resolution','archiver','ip_address','mac_address','warranty','date_cleaned'] },
-  doors: { table: 'doors', order: 'zone,name', zoned: true, columns: ['name','zone','status','tech','reader','lock_type','door_swing','access_type','anti_passback','controller_type','ip_address','install_date','controller_warranty_expiry','reader_warranty_expiry','lock_warranty_expiry','comments'] },
-  servers: { table: 'servers', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','capacity','used','health','apps','serial','warranty_expiry','comments'] },
-  switches: { table: 'switches', order: 'zone,name', zoned: true, columns: ['name','zone','status','model','firmware','ip_address','mac','warranty_expiry','comments'],
+  cameras: { table: 'cameras', order: 'zone, name', zoned: true, columns: ['name','zone','status','comments','model','manufacturer','resolution','archiver','ip_address','mac_address','warranty','date_cleaned','next_service_due'] },
+  doors: { table: 'doors', order: 'zone,name', zoned: true, columns: ['name','zone','status','tech','reader','lock_type','door_swing','access_type','anti_passback','controller_type','ip_address','install_date','controller_warranty_expiry','reader_warranty_expiry','lock_warranty_expiry','comments','next_service_due'] },
+  servers: { table: 'servers', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','capacity','used','health','apps','serial','warranty_expiry','comments','next_service_due'] },
+  switches: { table: 'switches', order: 'zone,name', zoned: true, columns: ['name','zone','status','model','firmware','ip_address','mac','warranty_expiry','comments','next_service_due'],
     // The CSV header stays 'mac' (what the importer reads); the column is mac_address.
     source: { mac: 'mac_address' } },
-  storage: { table: 'storage', order: 'zone,name', zoned: true, columns: ['name','zone','status','type','make','model','capacity','used','serial','warranty_expiry','comments'] },
-  intrusion: { table: 'intrusion', order: 'zone,name', zoned: true, columns: ['name','zone','status','module','sensor_type','ip_address','warranty_expiry','comments'] },
-  stations: { table: 'stations', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','apps','ip_address','install_date','warranty_expiry'] },
-  monitors: { table: 'monitors', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','size','install_date','warranty_expiry'] },
+  storage: { table: 'storage', order: 'zone,name', zoned: true, columns: ['name','zone','status','type','make','model','capacity','used','serial','warranty_expiry','comments','next_service_due'] },
+  intrusion: { table: 'intrusion', order: 'zone,name', zoned: true, columns: ['name','zone','status','module','sensor_type','ip_address','warranty_expiry','comments','next_service_due'] },
+  stations: { table: 'stations', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','apps','ip_address','install_date','warranty_expiry','next_service_due'] },
+  monitors: { table: 'monitors', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','size','install_date','warranty_expiry','next_service_due'] },
   software: { table: 'software', order: 'name', zoned: false, columns: ['name','vendor','version','license_type','status','expiry_date','warranty_expiry','comments'] },
   servicerequests: { table: 'service_requests', order: 'created_at DESC', zoned: false, file: 'service-requests', columns: ['sr_id','client','site','subject','category','priority','assigned_to','status','notes','received'] },
 };
 const EXPORT_LINK_TTL_MS = 60 * 1000;
 const exportLinks = new Map(); // token -> { type, template, filename, csv, expires }
-const EXPORT_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry', 'install_date', 'expiry_date', 'date_cleaned', 'received']);
+const EXPORT_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry', 'install_date', 'expiry_date', 'date_cleaned', 'received', 'next_service_due']);
 const exportJamaicaDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit' });
 
 // Dates go out as YYYY-MM-DD. pg reads a DATE column as local midnight, so a
@@ -2894,11 +2940,11 @@ app.get('/api/stations', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM stations WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM stations ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/stations/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/stations/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, name, zone, make, model, apps, ip_address, install_date, warranty_expiry } = req.body;
@@ -2921,6 +2967,7 @@ app.put('/api/stations/:id', authMiddleware, blockAssetEdit, async (req, res) =>
       'UPDATE stations SET name=COALESCE($1,name),zone=COALESCE($2,zone),status=COALESCE($3,status),make=COALESCE($4,make),model=COALESCE($5,model),apps=COALESCE($6,apps),ip_address=COALESCE($7,ip_address),install_date=$8,warranty_expiry=$9,updated_at=CURRENT_TIMESTAMP WHERE id=$10';
     const params = userClientId ? [name,zone,status,make,model,apps,ip_address,install_date,warranty_expiry,id,userClientId] : [name,zone,status,make,model,apps,ip_address,install_date,warranty_expiry,id];
     await pool.query(query, params);
+    await saveNextServiceDue(req, 'stations', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Station ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2933,11 +2980,11 @@ app.get('/api/monitors', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM monitors WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM monitors ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(filterByZoneAccess(result.rows, req));
+    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
   } catch (err) { res.json([]); }
 });
 
-app.put('/api/monitors/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+app.put('/api/monitors/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
   const { status, name, zone, make, model, size, install_date, warranty_expiry } = req.body;
@@ -2960,6 +3007,7 @@ app.put('/api/monitors/:id', authMiddleware, blockAssetEdit, async (req, res) =>
       'UPDATE monitors SET name=COALESCE($1,name),zone=COALESCE($2,zone),status=COALESCE($3,status),make=COALESCE($4,make),model=COALESCE($5,model),size=COALESCE($6,size),install_date=$7,warranty_expiry=$8,updated_at=CURRENT_TIMESTAMP WHERE id=$9';
     const params = userClientId ? [name,zone,status,make,model,size,install_date,warranty_expiry,id,userClientId] : [name,zone,status,make,model,size,install_date,warranty_expiry,id];
     await pool.query(query, params);
+    await saveNextServiceDue(req, 'monitors', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Monitor ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -3121,6 +3169,20 @@ const DOOR_WARRANTY_SCHEMA = [
   `ALTER TABLE doors ADD COLUMN IF NOT EXISTS reader_warranty_expiry DATE`,
   `ALTER TABLE doors ADD COLUMN IF NOT EXISTS lock_warranty_expiry DATE`,
 ];
+
+// Same statements as migrations/009_next_service_due.sql. Every physical asset
+// table (not software) gets next_service_due, defaulting to today + 3 months.
+// The backfill of existing rows runs only in the run that creates the column
+// and only fills NULLs, so a restart never resets a date (or a date staff
+// cleared on purpose).
+const SERVICE_DUE_TABLES = ['cameras', 'doors', 'servers', 'storage', 'switches', 'intrusion', 'stations', 'monitors'];
+const SERVICE_DUE_SCHEMA = SERVICE_DUE_TABLES.map(t => `DO $$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${t}' AND column_name = 'next_service_due') THEN
+      ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS next_service_due DATE DEFAULT (CURRENT_DATE + INTERVAL '3 months')::date;
+      UPDATE ${t} SET next_service_due = (CURRENT_DATE + INTERVAL '3 months')::date WHERE next_service_due IS NULL;
+    END IF;
+  END $$`);
 
 function jamaicaParts(date = new Date()) {
   const parts = {};
