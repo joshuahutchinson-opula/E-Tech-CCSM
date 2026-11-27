@@ -164,6 +164,11 @@ pool.connect((err, client, release) => {
     pool.query('ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_full_url TEXT')
       .then(() => console.log('✅ clients.logo_full_url column ready'))
       .catch(e => console.error('❌ Could not add clients.logo_full_url:', e.message));
+    // Keep a client's logo colours on dark themes (also in migrations/011).
+    // false (the default) = shown white on dark, as before.
+    pool.query('ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_keep_colours BOOLEAN DEFAULT false')
+      .then(() => console.log('✅ clients.logo_keep_colours column ready'))
+      .catch(e => console.error('❌ Could not add clients.logo_keep_colours:', e.message));
     // First-login walkthrough (also in migrations/005). NULL = not done yet.
     pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarded_at TIMESTAMP')
       .then(() => console.log('✅ users.onboarded_at column ready'))
@@ -2023,7 +2028,7 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   if (!dbConnected) return res.json([]);
   try {
-    const result = await pool.query('SELECT id,name,email,phone,address,logo_url,logo_full_url FROM clients');
+    const result = await pool.query('SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours FROM clients');
     res.json(result.rows);
   } catch (err) { res.json([]); }
 });
@@ -2033,7 +2038,7 @@ app.get('/api/my-client', authMiddleware, async (req, res) => {
   if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   try {
-    const result = await pool.query('SELECT id,name,logo_url,logo_full_url FROM clients WHERE id=$1', [req.user.client_id]);
+    const result = await pool.query('SELECT id,name,logo_url,logo_full_url,logo_keep_colours FROM clients WHERE id=$1', [req.user.client_id]);
     if (!result.rows[0]) return res.status(404).json({ error: 'Client not found' });
     // The dashboard checks this on every load to decide on the walkthrough.
     const me = await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
@@ -2096,7 +2101,7 @@ app.post('/api/clients', authMiddleware, async (req, res) => {
   const badLogo = invalidClientLogo(req.body);
   if (badLogo) return res.status(400).json({ error: badLogo });
   try {
-    const result = await pool.query('INSERT INTO clients (name,email,phone,address,logo_url,logo_full_url) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [name,email ?? null,phone,address,req.body.logo_url||null,req.body.logo_full_url||null]);
+    const result = await pool.query('INSERT INTO clients (name,email,phone,address,logo_url,logo_full_url,logo_keep_colours) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *', [name,email ?? null,phone,address,req.body.logo_url||null,req.body.logo_full_url||null,req.body.logo_keep_colours === true]);
     await logActivity(1, req.user.username, 'Created', 'Client ' + name + ' added');
     res.json(result.rows[0]);
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2119,6 +2124,7 @@ app.put('/api/clients/:name', authMiddleware, async (req, res) => {
   for (const key of LOGO_FIELDS) {
     if (Object.prototype.hasOwnProperty.call(req.body, key)) { params.push(req.body[key] || null); sets.push(`${key}=$${params.length}`); }
   }
+  if (Object.prototype.hasOwnProperty.call(req.body, 'logo_keep_colours')) { params.push(req.body.logo_keep_colours === true); sets.push(`logo_keep_colours=$${params.length}`); }
   if (renaming) { params.push(newName); sets.push(`name=$${params.length}`); }
   params.push(name);
   // A rename also moves SRs that store the client by name, in one transaction.
