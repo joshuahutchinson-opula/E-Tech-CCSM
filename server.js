@@ -176,6 +176,11 @@ pool.connect((err, client, release) => {
     runSchema(SERVICE_DUE_SCHEMA)
       .then(() => console.log('✅ Next service due columns ready'))
       .catch(e => console.error('❌ Could not add next service due columns:', e.message));
+    // Camera login, admin only (also in migrations/010). Then, once ever,
+    // logins written in camera comments are moved into the new fields.
+    runSchema(CAMERA_LOGIN_SCHEMA)
+      .then(() => { console.log('✅ Camera login columns ready'); return moveCameraLoginsFromComments(); })
+      .catch(e => console.error('❌ Could not set up camera login columns:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -716,11 +721,20 @@ app.get('/api/cameras', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM cameras WHERE client_id = $1 ORDER BY zone, name' : 'SELECT * FROM cameras ORDER BY zone, name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(withServiceDue(filterByZoneAccess(result.rows, req)));
+    res.json(withCameraLogin(withServiceDue(filterByZoneAccess(result.rows, req)), req));
   } catch (err) {
     res.json([]);
   }
 });
+
+// Camera login (login_username, login_password) is for admins only: removed
+// from camera rows sent to any other role. Pass no req to remove it always
+// (exports).
+function withCameraLogin(rows, req) {
+  if (req && req.user && req.user.role === 'admin') return rows;
+  rows.forEach(r => { delete r.login_username; delete r.login_password; });
+  return rows;
+}
 
 // The purchase_date columns on asset tables are kept but unused (no route reads or writes them).
 // MACs with 12 hex digits are stored as XX:XX:XX:XX:XX:XX; anything else is kept
@@ -785,8 +799,14 @@ app.put('/api/cameras/:id', authMiddleware, blockAssetEdit, readNextServiceDue, 
         `UPDATE cameras SET name=COALESCE($1,name),zone=COALESCE($2,zone),status=COALESCE($3,status),model=COALESCE($4,model),manufacturer=COALESCE($5,manufacturer),resolution=COALESCE($6,resolution),archiver=COALESCE($7,archiver),ip_address=COALESCE($8,ip_address),mac_address=COALESCE($9,mac_address),warranty=$10,date_cleaned=$11,comments=COALESCE($12,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$13`;
       const params = userClientId ? [name,zone,status,model,manufacturer,resolution,archiver,ip_address,formatMac(mac_address),warranty,date_cleaned,comments,id,userClientId] : [name,zone,status,model,manufacturer,resolution,archiver,ip_address,formatMac(mac_address),warranty,date_cleaned,comments,id];
       await pool.query(query, params);
+      // Camera login: admins only, and only the fields actually sent.
+      const has = k => Object.prototype.hasOwnProperty.call(req.body, k);
+      if (has('login_username') || has('login_password')) {
+        await pool.query('UPDATE cameras SET login_username=COALESCE($1,login_username),login_password=COALESCE($2,login_password) WHERE id=$3',
+          [has('login_username') ? String(req.body.login_username ?? '') : null, has('login_password') ? String(req.body.login_password ?? '') : null, id]);
+      }
     } else {
-      const query = userClientId ? 'UPDATE cameras SET status=COALESCE($1,status),comments=COALESCE($2,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$3 AND client_id=$4' : 'UPDATE cameras SET status=COALESCE($1,status),comments=COALESCE($2,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$3';
+      const query = userClientId ? 'UPDATE cameras SET status=COALESCE($1,status),comments=COALESCE($2,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$3 AND client_id=$4': 'UPDATE cameras SET status=COALESCE($1,status),comments=COALESCE($2,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$3';
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
@@ -821,7 +841,7 @@ app.get('/api/cameras/export', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM cameras WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM cameras ORDER BY zone,name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(withServiceDue(result.rows));
+    res.json(withCameraLogin(withServiceDue(result.rows)));
   } catch (err) { res.json([]); }
 });
 
@@ -1388,6 +1408,7 @@ app.patch('/api/assets/:type/:id', authMiddleware, async (req, res) => {
     );
     const asset = result.rows[0];
     if (!asset) return res.status(404).json({ error: 'Device not found' });
+    if (type === 'cameras') withCameraLogin([asset], req);
     const assetClient = await getClientNameById(asset.client_id);
     await logActivity(asset.client_id || 1, req.user.username, 'Updated', `${spec.label} ${asset.name || id} comment updated (${assetClient})`);
     res.json({ success: true, data: asset });
@@ -3183,6 +3204,100 @@ const SERVICE_DUE_SCHEMA = SERVICE_DUE_TABLES.map(t => `DO $$
       UPDATE ${t} SET next_service_due = (CURRENT_DATE + INTERVAL '3 months')::date WHERE next_service_due IS NULL;
     END IF;
   END $$`);
+
+// Same statements as migrations/010_camera_login.sql. Camera login username
+// and password, plain text, seen and changed by admins only.
+// one_time_steps records startup steps that must never run twice.
+const CAMERA_LOGIN_SCHEMA = [
+  `ALTER TABLE cameras ADD COLUMN IF NOT EXISTS login_username TEXT DEFAULT ''`,
+  `ALTER TABLE cameras ADD COLUMN IF NOT EXISTS login_password TEXT DEFAULT ''`,
+  `CREATE TABLE IF NOT EXISTS one_time_steps (
+    name TEXT PRIMARY KEY,
+    ran_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+];
+
+// Pulls a camera login out of a comment. The comment is split into parts on
+// "; " or " · ". A part is a login part only if it is exactly a labelled
+// value: "Username: root", "User: admin", "Password: abc", "Login: admin / abc"
+// or "Username: root Password: abc". Values are single words (no spaces).
+// Returns null when there is nothing to move, or when anything about a
+// password is unclear (a part mentions a password but isn't one of the forms
+// above, or two parts disagree), so that comment is left alone. Otherwise
+// returns the username/password found ('' if none) and the comment with the
+// login parts removed and everything else exactly as it was.
+const LOGIN_USER_LABEL = '(?:user(?:[ _-]?name)?|login(?:[ _-]?(?:user(?:[ _-]?name)?|name))?)';
+const LOGIN_PASS_LABEL = '(?:pass(?:word)?|pwd|pw)';
+const LOGIN_PART_PATTERNS = [
+  { re: new RegExp(`^${LOGIN_USER_LABEL}\\s*[:=]\\s*(\\S+)\\s*,?\\s*${LOGIN_PASS_LABEL}\\s*[:=]\\s*(\\S+)$`, 'i'), user: 1, pass: 2 },
+  { re: new RegExp(`^(?:${LOGIN_USER_LABEL}|credentials|creds?)\\s*[:=]\\s*([^\\s/]+)\\s*/\\s*(\\S+)$`, 'i'), user: 1, pass: 2 },
+  { re: new RegExp(`^${LOGIN_USER_LABEL}\\s*[:=]\\s*([^\\s/]+)$`, 'i'), user: 1 },
+  { re: new RegExp(`^${LOGIN_PASS_LABEL}\\s*[:=]\\s*(\\S+)$`, 'i'), pass: 1 },
+];
+const MENTIONS_PASSWORD = /pass(?:word|wd)?\b|\bpwd\b|\bpw\b/i;
+
+function extractCameraLogin(comment) {
+  if (!comment || typeof comment !== 'string') return null;
+  const tokens = comment.split(/(; | · )/); // even = parts, odd = separators
+  let username = '', password = '', found = false;
+  const removed = new Set();
+  for (let i = 0; i < tokens.length; i += 2) {
+    const part = tokens[i].trim();
+    const match = LOGIN_PART_PATTERNS.map(p => ({ p, m: part.match(p.re) })).find(x => x.m);
+    if (!match) {
+      if (MENTIONS_PASSWORD.test(part)) return null;
+      continue;
+    }
+    const u = match.p.user ? match.m[match.p.user] : '';
+    const pw = match.p.pass ? match.m[match.p.pass] : '';
+    if ((u && username && u !== username) || (pw && password && pw !== password)) return null;
+    if (u) username = u;
+    if (pw) password = pw;
+    removed.add(i);
+    found = true;
+  }
+  if (!found) return null;
+  // Rebuild from the kept parts, each keeping the separator that came before it.
+  let rest = '', first = true;
+  for (let i = 0; i < tokens.length; i += 2) {
+    if (removed.has(i)) continue;
+    rest += (first ? '' : tokens[i - 1]) + tokens[i];
+    first = false;
+  }
+  return { username, password, comment: rest };
+}
+
+// One-time: move logins written in camera comments into login_username /
+// login_password. The one_time_steps row is written in the same transaction,
+// so it runs exactly once even with several server instances. A login is only
+// moved into an empty field (or one already holding the same value);
+// otherwise that camera's comment is left alone.
+async function moveCameraLoginsFromComments() {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const claim = await client.query("INSERT INTO one_time_steps (name) VALUES ('camera_logins_from_comments') ON CONFLICT (name) DO NOTHING RETURNING name");
+    if (!claim.rowCount) { await client.query('ROLLBACK'); return; }
+    const cams = await client.query("SELECT id, comments, login_username, login_password FROM cameras WHERE comments IS NOT NULL AND comments <> ''");
+    let moved = 0;
+    for (const cam of cams.rows) {
+      const login = extractCameraLogin(cam.comments);
+      if (!login) continue;
+      const curUser = cam.login_username || '', curPass = cam.login_password || '';
+      if ((login.username && curUser && curUser !== login.username) || (login.password && curPass && curPass !== login.password)) continue;
+      await client.query('UPDATE cameras SET login_username=$1, login_password=$2, comments=$3 WHERE id=$4',
+        [login.username || curUser, login.password || curPass, login.comment, cam.id]);
+      moved++;
+    }
+    await client.query('COMMIT');
+    console.log(`✅ Camera logins moved out of comments (${moved} camera${moved === 1 ? '' : 's'})`);
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
 
 function jamaicaParts(date = new Date()) {
   const parts = {};
