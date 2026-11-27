@@ -164,6 +164,10 @@ pool.connect((err, client, release) => {
     pool.query('ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_full_url TEXT')
       .then(() => console.log('✅ clients.logo_full_url column ready'))
       .catch(e => console.error('❌ Could not add clients.logo_full_url:', e.message));
+    // Set by client edits (PUT /api/clients/:name); also in migrations/012.
+    pool.query('ALTER TABLE clients ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP')
+      .then(() => console.log('✅ clients.updated_at column ready'))
+      .catch(e => console.error('❌ Could not add clients.updated_at:', e.message));
     // Keep a client's logo colours on dark themes (also in migrations/011).
     // false (the default) = shown white on dark, as before.
     pool.query('ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_keep_colours BOOLEAN DEFAULT false')
