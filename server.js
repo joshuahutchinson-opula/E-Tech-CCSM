@@ -1687,6 +1687,30 @@ app.get('/api/service-requests/search', authMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ---- Service requests → EEST support tasks ----
+// Each SR is posted to EEST (Operations Center) whenever it's created or
+// changes; EEST keeps one support task per SR and closes the SR back through
+// PUT /api/service-requests/:id when the task is completed there. Off unless
+// EEST_URL (or EEST_API_URL) and EEST_INTEGRATION_KEY (or CAMS_INTEGRATION_KEY)
+// are set. Never blocks or fails the CAMS request.
+function notifyEest(sr) {
+  const origin = String(process.env.EEST_URL || process.env.EEST_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
+  const key = process.env.EEST_INTEGRATION_KEY || process.env.CAMS_INTEGRATION_KEY;
+  if (!origin || !key || !sr || !sr.id) return;
+  const body = {
+    id: sr.id, sr_id: sr.sr_id, client_id: sr.client_id, client: sr.client, site: sr.site, category: sr.category,
+    subject: sr.subject, body: sr.body, priority: sr.priority, status: sr.status, created_by: sr.created_by,
+    assigned_to: sr.assigned_to, url: process.env.APP_URL || 'https://e-tech-cams.up.railway.app'
+  };
+  fetch(origin + '/api/integrations/cams/service-requests', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Integration-Key': key },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000)
+  }).then(r => { if (!r.ok) console.error(`EEST didn't take SR ${sr.sr_id}: ${r.status}`); })
+    .catch(err => console.error(`Couldn't send SR ${sr.sr_id} to EEST:`, err.message));
+}
+
 // SR-1000..SR-9999 at random, retried until unused; after 20 clashes it
 // falls back to SR- and five digits.
 async function newSrId() {
@@ -1731,6 +1755,7 @@ app.post('/api/service-requests', authMiddleware, async (req, res) => {
     );
     await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [result.rows[0].id, new Date().toLocaleTimeString(), 'Created by ' + req.user.username]);
     await logActivity(clientId, req.user.username, 'Created', 'SR ' + srId + ' created for ' + client);
+    notifyEest(result.rows[0]);
     
     // Shared-mailbox token, not req.user.msToken (which expires after ~1h).
     const msToken = await getValidGraphToken();
@@ -1857,6 +1882,7 @@ app.put('/api/service-requests/:id', authMiddleware, async (req, res) => {
     }
     
     const updated = await pool.query('SELECT * FROM service_requests WHERE id=$1', [id]);
+    if (updateResult.rowCount > 0) notifyEest(updated.rows[0]);
     res.json({ success: true, data: updated.rows[0] });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1887,6 +1913,7 @@ app.post('/api/service-requests/:id/transfer', authMiddleware, async (req, res) 
     }
     
     const updated = await pool.query('SELECT * FROM service_requests WHERE id=$1', [id]);
+    notifyEest(updated.rows[0]);
     res.json({ success: true, data: updated.rows[0] });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
