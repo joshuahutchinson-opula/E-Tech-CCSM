@@ -321,11 +321,12 @@ input[type="date"] { color-scheme:dark; }
 .door-panel-zone { font-size:11px;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.06em; }
 .door-panel-name { font-size:16px;font-weight:600;color:var(--text-primary);margin:4px 0 8px;overflow-wrap:anywhere; }
 .door-panel-meta { display:flex;align-items:center;justify-content:space-between;gap:8px; }
-.door-panel-grid { display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px; } .door-panel-grid .door-sub-section { padding:10px;min-width:0; }
-.door-panel .sub-row { flex-wrap:wrap;gap:2px 6px; } .door-panel .door-sub-section .sub-row .sub-label { color:var(--text-secondary); } .door-panel .sub-val { text-align:right;overflow-wrap:anywhere; }
 .door-panel-sec { margin-top:14px;padding-top:12px;border-top:1px solid var(--card-border);font-size:12px;color:var(--text-primary); }
-.door-panel-sec .sub-title { font-size:10px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px; }
-.door-panel-due { display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap; } .door-panel-comments { white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5; }
+.door-panel-h { font-size:10px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.08em;margin:0 0 8px; }
+.door-dl { display:grid;grid-template-columns:104px minmax(0,1fr);gap:7px 10px;margin:0;line-height:1.45; }
+.door-dl dt { color:var(--text-secondary);margin:0; } .door-dl dd { margin:0;color:var(--text-primary);overflow-wrap:anywhere; }
+.door-dl dd.door-dl-due { display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap; }
+.door-panel-comments div { white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5; } .door-panel-comments div+div { margin-top:4px; }
 .door-panel-more { display:flex;gap:6px;flex-wrap:wrap; }
 @media(max-width:899px){
   .door-layout { grid-template-columns:minmax(0,1fr); }
@@ -338,7 +339,6 @@ input[type="date"] { color-scheme:dark; }
   .door-table td { height:auto;padding:9px 6px; } .door-dot { display:inline-block; } .door-row-sub { display:block; }
   #door-cards-container .zone-header { flex-wrap:wrap;row-gap:6px; } #door-cards-container .zone-header > div:last-child { flex:1 1 100%;display:flex;align-items:center;justify-content:space-between;gap:6px; } .door-zone-sum { justify-content:flex-start; }
 }
-@media(max-width:360px){ .door-panel-grid { grid-template-columns:1fr; } }
 
 .file-explorer { background:var(--card-bg);border:1px solid var(--card-border);border-radius:6px;overflow-y:auto;max-height:400px;margin-top:8px; }
 .file-explorer::-webkit-scrollbar { width:4px; }
@@ -1550,12 +1550,17 @@ function doorShown(f){var hit=f.find(function(d){return String(d.id)===doorSelec
 function renderDoorPanel(f){var p=document.getElementById('door-panel'),lay=document.getElementById('door-layout');if(!p||!lay)return;var d=doorShown(f),sid=d?String(d.id):null;
   document.querySelectorAll('#door-cards-container .door-row').forEach(function(r){var on=r.getAttribute('data-door-id')===sid,b=r.querySelector('.door-name-btn');r.classList.toggle('selected',on);if(on)b.setAttribute('aria-current','true');else b.removeAttribute('aria-current');});
   lay.classList.toggle('no-panel',!d);if(!d){p.innerHTML='';doorSheetOpen=false;p.classList.remove('open');return;}
-  var idx=DOORS.indexOf(d),none='<span class="door-muted">Not set</span>',val=function(v){return v?esc(v):none;},war=function(v){return v?getWarrantyDisplay(v):none;},row=function(l,v){return'<div class="sub-row"><span class="sub-label">'+l+'</span><span class="sub-val">'+v+'</span></div>';},box=function(t,rows){return'<div class="door-sub-section"><div class="sub-title">'+t+'</div>'+rows+'</div>';};
+  var idx=DOORS.indexOf(d),none='<span class="door-muted">Not set</span>',val=function(v){return v?esc(v):none;},war=function(v){return v?getWarrantyDisplay(v):none;},row=function(l,v,cls){return'<dt>'+l+'</dt><dd'+(cls?' class="'+cls+'"':'')+'>'+v+'</dd>';},sec=function(t,rows){return'<section class="door-panel-sec"><h3 class="door-panel-h">'+t+'</h3><dl class="door-dl">'+rows+'</dl></section>';};
+  // Comments: each part (split on " · " and "; ") on its own line.
+  var notes=String(d.comments||'').split(/ · |; /).map(function(s){return s.trim();}).filter(Boolean);
   p.innerHTML='<div class="door-panel-top"><span class="door-panel-zone">'+(d.zone?esc(d.zone):'No zone')+'</span><button type="button" class="btn btn-xs door-panel-close" onclick="closeDoorSheet()" aria-label="Close door details"><i class="ti ti-x"></i></button></div>'
     +'<div class="door-panel-name">'+esc(d.name||'—')+'</div><div class="door-panel-meta">'+doorPill(d.status)+'<button type="button" class="btn btn-sm btn-accent" onclick="openDoorDetail('+idx+')"><i class="ti ti-edit"></i> Edit</button></div>'
-    +'<div class="door-panel-grid">'+box('Door',row('Swing',val(d.door_swing))+row('Access type',val(d.access_type))+row('Anti-passback',val(d.anti_passback)))+box('Controller',row('Type',val(d.controller_type))+row('IP',d.ip_address?'<span class="mono">'+esc(d.ip_address)+'</span>':none)+row('Warranty',war(d.controller_warranty_expiry)))+box('Reader',row('Type',val(d.reader))+row('Warranty',war(d.reader_warranty_expiry)))+box('Lock',row('Type',val(d.lock_type))+row('Warranty',war(d.lock_warranty_expiry)))+'</div>'
-    +'<div class="door-panel-sec"><div class="sub-title">Next service due</div><div class="door-panel-due"><span>'+doorServiceDue(d.next_service_due,none)+'</span>'+(isAdmin?'<button type="button" class="btn btn-xs" onclick="doorServicedToday(this,'+idx+')">Serviced today</button>':'')+'</div></div>'
-    +'<div class="door-panel-sec"><div class="sub-title">Comments</div><div class="door-panel-comments">'+(d.comments?esc(d.comments):'<span class="door-muted">No comments</span>')+'</div></div>'
+    +sec('Door',row('Swing',val(d.door_swing))+row('Access',val(d.access_type))+row('Anti-passback',val(d.anti_passback)))
+    +sec('Controller',row('Type',val(d.controller_type))+row('IP address',d.ip_address?'<span class="mono">'+esc(d.ip_address)+'</span>':none)+row('Warranty',war(d.controller_warranty_expiry)))
+    +sec('Reader',row('Type',val(d.reader))+row('Warranty',war(d.reader_warranty_expiry)))
+    +sec('Lock',row('Type',val(d.lock_type))+row('Warranty',war(d.lock_warranty_expiry)))
+    +sec('Service',row('Next due','<span>'+doorServiceDue(d.next_service_due,none)+'</span>'+(isAdmin?'<button type="button" class="btn btn-xs" onclick="doorServicedToday(this,'+idx+')">Serviced today</button>':''),'door-dl-due'))
+    +'<section class="door-panel-sec"><h3 class="door-panel-h">Comments</h3><div class="door-panel-comments">'+(notes.length?notes.map(function(s){return'<div>'+esc(s)+'</div>';}).join(''):'<span class="door-muted">No comments</span>')+'</div></section>'
     +'<div class="door-panel-sec door-panel-more"><button type="button" class="btn btn-xs" onclick="openMaintenanceHistory(\'door\','+idx+')"><i class="ti ti-history"></i> History</button><button type="button" class="btn btn-xs btn-accent" onclick="createSRFromAsset(\'door\','+idx+')"><i class="ti ti-clipboard-list"></i> Create SR</button></div>';
   p.classList.toggle('open',doorSheetOpen);}
 function selectDoor(id){doorSelectedId=String(id);if(window.matchMedia('(max-width:899px)').matches)doorSheetOpen=true;renderDoorPanel(getFilteredDoors());if(doorSheetOpen){var c=document.querySelector('#door-panel .door-panel-close');if(c)c.focus();}}
