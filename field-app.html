@@ -553,6 +553,27 @@
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
     }
+    /* ---------- Walkthrough (same look as the dashboard's) ---------- */
+    .tour-root { position: fixed; inset: 0; z-index: 200; }
+    .tour-root.tour-centred { background: rgba(0, 0, 0, 0.62); }
+    .tour-root [hidden] { display: none !important; }
+    .tour-spot { position: fixed; border-radius: 12px; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.62); outline: 2px solid var(--accent); outline-offset: 2px; pointer-events: none; transition: top 180ms var(--ease), left 180ms var(--ease), width 180ms var(--ease), height 180ms var(--ease); }
+    .tour-card { position: fixed; left: 50%; transform: translateX(-50%); width: min(420px, calc(100vw - 24px)); max-height: calc(100vh - 24px - var(--safe-top) - var(--safe-bottom)); overflow-y: auto; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6); }
+    .tour-card:focus { outline: none; }
+    .tour-card.at-top { top: calc(var(--safe-top) + 12px); }
+    .tour-card.at-bottom { bottom: calc(var(--safe-bottom) + 12px); }
+    .tour-card.at-centre { top: 50%; transform: translate(-50%, -50%); }
+    .tour-progress { height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+    .tour-progress-bar { height: 100%; background: var(--accent); transition: width 180ms var(--ease); }
+    .tour-count { font-size: 12px; color: var(--text-2); margin: 8px 0 10px; }
+    .tour-title { font-size: 17px; font-weight: 700; margin-bottom: 6px; }
+    .tour-text { font-size: 15px; line-height: 1.5; color: var(--text-2); }
+    .tour-ack { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; font-size: 15px; cursor: pointer; }
+    .tour-ack input { width: 20px; height: 20px; margin-top: 1px; flex-shrink: 0; accent-color: var(--accent-fill); }
+    .tour-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+    .tour-actions .tour-close { margin-right: auto; }
+    @media (prefers-reduced-motion: reduce) { .tour-spot, .tour-progress-bar { transition: none !important; } }
+
     @media (max-width: 360px) {
       .summary-card .sc-num { font-size: 26px; }
       .tabbar button { font-size: 11px; }
@@ -666,6 +687,11 @@
           <button type="button" class="btn block" data-action="install"><i class="ti ti-download" aria-hidden="true"></i> Install app</button>
           <p class="hint" style="margin-top:0;">Adds CAMS Field to your home screen so it opens like an app.</p>
         </div>
+      </div>
+      <h2 class="section-title">Help</h2>
+      <div class="card settings" style="padding-top:16px;">
+        <button type="button" class="btn block" data-action="tour-replay"><i class="ti ti-help-circle" aria-hidden="true"></i> Replay walkthrough</button>
+        <p class="hint" style="margin-top:0;">A quick tour of CAMS Field. Something not working? Email support@e-techsystemsja.com.</p>
       </div>
       <h2 class="section-title">Account</h2>
       <div class="card settings" style="padding-top:16px;">
@@ -1206,6 +1232,7 @@ function stopTimers() {
   timers = [];
 }
 function resetState() {
+  closeFieldTour();
   ASSET_TYPES.forEach(function(t) { ASSETS[t.key] = []; });
   SERVICE_REQUESTS = []; AUDIT_LOG = []; setClients([]);
   INSTALL_JOBS = null; installProblem = null; installLoaded = false; instProjectId = null; instDepth = 0;
@@ -1297,6 +1324,7 @@ async function initApp() {
   renderInstallUI();
   updateProfile();
   renderAll();
+  maybeStartFieldTour();
   if (!navigator.onLine) {
     var cached = loadCachedData();
     setOfflineBanner(true, cached ? cached.cachedAt : null);
@@ -2872,6 +2900,145 @@ function toast(m, type) {
 })();
 
 // ============================================================
+// WALKTHROUGH (once per person per phone; Profile → Help replays it)
+// ============================================================
+// Unskippable the first time: a dimmed layer blocks the app, focus stays in
+// the card, and only Finish (after ticking the checkbox) ends it. This phone's
+// record (cams_field_tour_done_<who>) decides whether it shows, so every phone
+// using the same login shows it once. Finishing also records it on the server
+// (POST /api/onboarding/complete, app 'field'); if that fails, e.g. offline,
+// it's sent again on the next start. Help replays it with a Close button and
+// never touches either record. The current step is kept in
+// cams_field_tour_step_<who>.
+var FTOUR = null;
+function fieldTourKey(kind) { return 'cams_field_tour_' + kind + '_' + lc(currentUser && (currentUser.email || currentUser.id)); }
+function fieldTourGet(kind) { try { return localStorage.getItem(fieldTourKey(kind)); } catch (e) { return null; } }
+function fieldTourSet(kind, value) {
+  try { if (value === null) localStorage.removeItem(fieldTourKey(kind)); else localStorage.setItem(fieldTourKey(kind), String(value)); } catch (e) {}
+}
+function fieldTourSteps() {
+  var tab = function(t) { return '.tabbar [data-tab="' + t + '"]'; };
+  return [
+    { title: 'Welcome to CAMS Field', text: 'CAMS Field puts your service requests, every client\'s devices and your installation jobs on your phone. This quick tour shows you around.' },
+    { target: ['#install-card'], title: 'Install the app', text: 'Tap Install to add CAMS Field to your home screen, so it opens full screen like any other app. On an iPhone, open this page in Safari, tap Share, then Add to Home Screen. Install app is also under Profile. If it\'s already on your home screen, you\'re set.' },
+    { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment: pick a client, then a site (zone), then a device. Search by name, site, IP or MAC, or show offline devices only. Tap a device to see its details and add a comment.' },
+    { target: [tab('tickets')], title: 'Tickets', text: 'Your service requests. Switch between Mine and All and filter by status. Open one to see its history, add a note, change its status or resolve it. The badge counts your open tickets.' },
+    { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from EEST: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours.' },
+    { target: ['#refresh-btn'], title: 'Working offline', text: 'With no signal, the app shows what\'s saved on this phone. Notes, status changes, comments and installation updates are queued, a badge up here shows how many are waiting, and they sync by themselves when you\'re back online (tap the badge to sync now). Pull down or tap refresh to update.' },
+    { target: [tab('profile')], title: 'Need help?', text: 'Profile has your theme, Sync now and Log out, and Help, which replays this tour. If something in CAMS Field isn\'t working, email support@e-techsystemsja.com.', last: true }
+  ];
+}
+function maybeStartFieldTour() {
+  if (!currentUser || FTOUR) return;
+  if (fieldTourGet('done')) { if (fieldTourGet('unsynced')) sendFieldTourDone(); return; }
+  setTimeout(function() { if (currentUser && !FTOUR && !fieldTourGet('done')) startFieldTour(false); }, 400);
+}
+function sendFieldTourDone() {
+  return apiCall('/onboarding/complete', { method: 'POST', body: JSON.stringify({ acknowledged: true, app: 'field' }) })
+    .then(function() { fieldTourSet('unsynced', null); }, function() { fieldTourSet('unsynced', '1'); });
+}
+function fieldTourVisible(el) {
+  if (!el || !el.getClientRects().length) return false;
+  var b = el.getBoundingClientRect(), cs = getComputedStyle(el);
+  return b.width > 0 && b.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+}
+function startFieldTour(replay) {
+  if (FTOUR || !currentUser) return;
+  closeAllSheets();
+  var steps = fieldTourSteps(), saved = parseInt(fieldTourGet('step'), 10), root = document.createElement('div');
+  root.className = 'tour-root';
+  root.innerHTML = '<div class="tour-spot" hidden></div><div class="tour-card" role="dialog" aria-modal="true" aria-labelledby="tour-title" aria-describedby="tour-text" tabindex="-1">' +
+    '<div class="tour-progress" aria-hidden="true"><div class="tour-progress-bar"></div></div><div class="tour-count"></div>' +
+    '<div class="tour-title" id="tour-title"></div><div class="tour-text" id="tour-text"></div>' +
+    '<label class="tour-ack" hidden><input type="checkbox" class="tour-ack-box"> <span>I understand how to use CAMS Field and where to get help.</span></label>' +
+    '<div class="tour-actions">' + (replay ? '<button type="button" class="btn small tour-close">Close</button>' : '') +
+    '<button type="button" class="btn small tour-back">Back</button><button type="button" class="btn small primary tour-next">Next</button></div></div>' +
+    '<div class="sr-only tour-sr" aria-live="polite"></div>';
+  document.body.appendChild(root);
+  var inerted = [];
+  [].forEach.call(document.body.children, function(el) { if (el !== root && !el.inert) { el.inert = true; inerted.push(el); } });
+  FTOUR = { replay: !!replay, steps: steps, i: replay || isNaN(saved) ? 0 : Math.max(0, Math.min(steps.length - 1, saved)), root: root, card: root.querySelector('.tour-card'), inerted: inerted };
+  var q = function(c) { return root.querySelector(c); };
+  q('.tour-next').onclick = fieldTourNext;
+  q('.tour-back').onclick = fieldTourBack;
+  if (replay) q('.tour-close').onclick = closeFieldTour;
+  q('.tour-ack-box').onchange = function() { q('.tour-next').disabled = !this.checked; };
+  FTOUR.onKey = function(e) {
+    if (!FTOUR) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (FTOUR.replay) closeFieldTour(); return; }
+    if (e.key === 'Tab') {
+      var f = [].filter.call(FTOUR.card.querySelectorAll('button,input'), function(x) { return !x.disabled && fieldTourVisible(x); });
+      e.preventDefault();
+      if (f.length) f[(f.indexOf(document.activeElement) + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+    }
+  };
+  FTOUR.onFocus = function(e) { if (FTOUR && !FTOUR.card.contains(e.target)) FTOUR.card.focus(); };
+  FTOUR.onMove = function() { if (FTOUR) fieldTourPosition(); };
+  document.addEventListener('keydown', FTOUR.onKey, true);
+  document.addEventListener('focusin', FTOUR.onFocus, true);
+  window.addEventListener('resize', FTOUR.onMove);
+  fieldTourRender();
+}
+function closeFieldTour() {
+  if (!FTOUR) return;
+  var t = FTOUR;
+  FTOUR = null;
+  document.removeEventListener('keydown', t.onKey, true);
+  document.removeEventListener('focusin', t.onFocus, true);
+  window.removeEventListener('resize', t.onMove);
+  t.inerted.forEach(function(el) { el.inert = false; });
+  t.root.remove();
+}
+function fieldTourNext() {
+  if (!FTOUR) return;
+  if (FTOUR.steps[FTOUR.i].last) { if (FTOUR.replay) closeFieldTour(); else fieldTourFinish(); return; }
+  FTOUR.i++;
+  fieldTourRender();
+}
+function fieldTourBack() { if (FTOUR && FTOUR.i > 0) { FTOUR.i--; fieldTourRender(); } }
+function fieldTourRender() {
+  var t = FTOUR, st = t.steps[t.i], n = t.steps.length, q = function(c) { return t.root.querySelector(c); };
+  q('.tour-count').textContent = 'Step ' + (t.i + 1) + ' of ' + n;
+  q('.tour-progress-bar').style.width = ((t.i + 1) / n * 100) + '%';
+  q('.tour-title').textContent = st.title;
+  q('.tour-text').textContent = st.text;
+  var finishing = st.last && !t.replay, box = q('.tour-ack-box'), next = q('.tour-next');
+  q('.tour-ack').hidden = !finishing;
+  q('.tour-back').hidden = t.i === 0;
+  next.textContent = st.last ? (t.replay ? 'Done' : 'Finish') : 'Next';
+  next.disabled = finishing && !box.checked;
+  q('.tour-sr').textContent = 'Step ' + (t.i + 1) + ' of ' + n + ': ' + st.title;
+  if (!t.replay) fieldTourSet('step', t.i);
+  fieldTourPosition();
+  t.card.focus({ preventScroll: true });
+}
+// The spotlight rings the step's element; the card sits in the other half of
+// the screen so it never covers it, or in the middle when there's nothing to show.
+function fieldTourPosition() {
+  var t = FTOUR, st = t.steps[t.i], spot = t.root.querySelector('.tour-spot');
+  var el = (st.target || []).map(function(s) { return document.querySelector(s); }).filter(fieldTourVisible)[0];
+  var b = el ? el.getBoundingClientRect() : null, p = 4;
+  t.root.classList.toggle('tour-centred', !b);
+  spot.hidden = !b;
+  if (b) {
+    spot.style.left = (b.left - p) + 'px'; spot.style.top = (b.top - p) + 'px';
+    spot.style.width = (b.width + 2 * p) + 'px'; spot.style.height = (b.height + 2 * p) + 'px';
+  }
+  var where = !b ? 'at-centre' : (b.top + b.bottom) / 2 > window.innerHeight / 2 ? 'at-top' : 'at-bottom';
+  t.card.classList.remove('at-centre', 'at-top', 'at-bottom');
+  t.card.classList.add(where);
+}
+function fieldTourFinish() {
+  var t = FTOUR, next = t.root.querySelector('.tour-next');
+  if (!t.root.querySelector('.tour-ack-box').checked || next.disabled) return;
+  fieldTourSet('done', new Date().toISOString());
+  fieldTourSet('step', null);
+  closeFieldTour();
+  toast('You\'re all set.', 'success');
+  sendFieldTourDone();
+}
+
+// ============================================================
 // EVENTS (one delegated handler; values come from data-* attributes)
 // ============================================================
 document.addEventListener('click', function(e) {
@@ -2936,6 +3103,7 @@ document.addEventListener('click', function(e) {
     case 'inst-mine': instMineOnly = !instMineOnly; renderInstallation(); break;
     case 'open-inst-device': openInstallDevice(el.dataset.id); break;
     case 'inst-save': saveInstallDevice(el); break;
+    case 'tour-replay': startFieldTour(true); break;
   }
 });
 document.addEventListener('change', function(e) {

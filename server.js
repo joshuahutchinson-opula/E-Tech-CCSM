@@ -177,6 +177,10 @@ pool.connect((err, client, release) => {
     pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarded_at TIMESTAMP')
       .then(() => console.log('✅ users.onboarded_at column ready'))
       .catch(e => console.error('❌ Could not add users.onboarded_at:', e.message));
+    // Staff walkthroughs (also in migrations/013).
+    pool.query(STAFF_ONBOARDING_SCHEMA)
+      .then(() => console.log('✅ staff_onboarding table ready'))
+      .catch(e => console.error('❌ Could not create staff_onboarding:', e.message));
     // Separate controller, reader and lock warranties on doors (also in migrations/008).
     runSchema(DOOR_WARRANTY_SCHEMA)
       .then(() => console.log('✅ Door part warranty columns ready'))
@@ -2085,10 +2089,60 @@ function onboardingRequired(u) {
   return (u.role === 'client_admin' || u.role === 'client_user') && !u.onboarded_at;
 }
 
+// Staff aren't in the users table, so their walkthroughs are recorded in
+// staff_onboarding, once per person per app ('dashboard' or 'field'). No row
+// means not done yet, so every existing staff member sees it once. The shared
+// technician login is one person here; the dashboard and field app also keep
+// a per-device record so each phone using it shows the walkthrough once.
+const STAFF_ONBOARDING_SCHEMA = `CREATE TABLE IF NOT EXISTS staff_onboarding (
+  staff_key TEXT NOT NULL,
+  app TEXT NOT NULL CHECK (app IN ('dashboard', 'field')),
+  completed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (staff_key, app)
+)`;
+const ONBOARDING_APPS = ['dashboard', 'field'];
+
+// Microsoft sign-ins by email; the password admin by username; the shared
+// technician login as one record. null for anyone else.
+function staffOnboardingKey(user) {
+  if (user.role === 'technician') return 'technician';
+  if (user.role !== 'admin') return null;
+  return user.email ? 'ms:' + String(user.email).toLowerCase() : 'admin:' + (user.username || user.id);
+}
+
+// GET /api/onboarding?app=dashboard|field → { required }.
+app.get('/api/onboarding', authMiddleware, async (req, res) => {
+  const appName = req.query.app || 'dashboard';
+  if (!ONBOARDING_APPS.includes(appName)) return res.status(400).json({ error: "app must be 'dashboard' or 'field'" });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    if (isClientAccount(req)) {
+      if (appName !== 'dashboard') return res.json({ required: false });
+      const me = await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
+      return res.json({ required: onboardingRequired(me.rows[0] || req.user) });
+    }
+    const key = staffOnboardingKey(req.user);
+    if (!key) return res.json({ required: false });
+    const done = await pool.query('SELECT 1 FROM staff_onboarding WHERE staff_key=$1 AND app=$2', [key, appName]);
+    res.json({ required: !done.rows.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/onboarding/complete', authMiddleware, async (req, res) => {
-  if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   if (!req.body || req.body.acknowledged !== true) return res.status(400).json({ error: 'Please confirm you understand how to use CAMS (acknowledged: true).' });
+  if (!isClientAccount(req)) {
+    const key = staffOnboardingKey(req.user);
+    if (!key) return res.status(403).json({ error: 'Not authorized' });
+    const appName = req.body.app || 'dashboard';
+    if (!ONBOARDING_APPS.includes(appName)) return res.status(400).json({ error: "app must be 'dashboard' or 'field'" });
+    try {
+      // Only the first completion is recorded (and logged).
+      const result = await pool.query('INSERT INTO staff_onboarding (staff_key, app) VALUES ($1, $2) ON CONFLICT DO NOTHING', [key, appName]);
+      if (result.rowCount) await logActivity(1, req.user.username || req.user.email || key, 'Onboarding', 'Completed ' + (appName === 'field' ? 'field app' : 'CAMS') + ' walkthrough');
+      return res.json({ success: true });
+    } catch (err) { return res.status(500).json({ error: err.message }); }
+  }
   try {
     // Only the first completion sets the time (and is logged).
     const result = await pool.query('UPDATE users SET onboarded_at=CURRENT_TIMESTAMP WHERE id=$1 AND onboarded_at IS NULL', [req.user.id]);

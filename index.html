@@ -493,7 +493,7 @@ input[type="month"] { color-scheme:dark; } :root.light-theme input[type="month"]
     <div class="sidebar-footer"><div class="user-av" id="user-avatar"></div><div class="user-info"><div class="user-name" id="user-name-display">Jane Doe</div><div class="user-role" id="user-role-display">Administrator</div></div><button class="btn btn-xs" onclick="logout()" style="color:var(--text-muted);"><i class="ti ti-logout"></i></button></div>
   </div>
   <div class="main">
-    <div class="topbar"><span class="page-title" id="page-title">Dashboard</span><div class="client-topbar-logo" id="client-topbar-logo"><img alt="" onerror="topbarLogoFailed()"></div><div class="topbar-right"><button class="btn theme-toggle-btn" onclick="toggleThemeDropdown()" id="theme-toggle-btn"><i class="ti ti-palette"></i> Theme</button><div class="theme-dropdown" id="theme-dropdown"><button class="theme-option" onclick="setTheme('dark');closeThemeDropdown();">🌙 Dark</button><button class="theme-option" onclick="setTheme('light');closeThemeDropdown();">☀️ Light</button><button class="theme-option" onclick="setTheme('jet-black');closeThemeDropdown();">⚫ Jet Black</button><div class="dd-sep client-menu-only"></div><button class="theme-option client-menu-only" onclick="closeThemeDropdown();startTour(true);">🎓 Replay tutorial</button><button class="theme-option client-menu-only" onclick="closeThemeDropdown();logout();">🚪 Log out</button></div><button class="add-btn" onclick="toggleAddDropdown()" id="add-btn"><i class="ti ti-plus"></i></button><div class="add-dropdown" id="add-dropdown"><button class="dd-item" onclick="openAddSRModal();closeAddDropdown();"><span class="dd-icon">📋</span> Add Service Request</button><div class="dd-sep" id="add-client-sep"></div><button class="dd-item" id="add-client-btn" onclick="openAddClientModal();closeAddDropdown();"><span class="dd-icon">👤</span> Add Client</button></div><span class="topbar-date" id="topbar-date"></span></div></div>
+    <div class="topbar"><span class="page-title" id="page-title">Dashboard</span><div class="client-topbar-logo" id="client-topbar-logo"><img alt="" onerror="topbarLogoFailed()"></div><div class="topbar-right"><button class="btn theme-toggle-btn" onclick="toggleThemeDropdown()" id="theme-toggle-btn"><i class="ti ti-palette"></i> Theme</button><div class="theme-dropdown" id="theme-dropdown"><button class="theme-option" onclick="setTheme('dark');closeThemeDropdown();">🌙 Dark</button><button class="theme-option" onclick="setTheme('light');closeThemeDropdown();">☀️ Light</button><button class="theme-option" onclick="setTheme('jet-black');closeThemeDropdown();">⚫ Jet Black</button><div class="dd-sep"></div><button class="theme-option" onclick="closeThemeDropdown();startTour(true);">🎓 Help</button><button class="theme-option client-menu-only" onclick="closeThemeDropdown();logout();">🚪 Log out</button></div><button class="add-btn" onclick="toggleAddDropdown()" id="add-btn"><i class="ti ti-plus"></i></button><div class="add-dropdown" id="add-dropdown"><button class="dd-item" onclick="openAddSRModal();closeAddDropdown();"><span class="dd-icon">📋</span> Add Service Request</button><div class="dd-sep" id="add-client-sep"></div><button class="dd-item" id="add-client-btn" onclick="openAddClientModal();closeAddDropdown();"><span class="dd-icon">👤</span> Add Client</button></div><span class="topbar-date" id="topbar-date"></span></div></div>
     <div class="content" id="main-content">
       <div class="ticker-wrap" id="dashboard-ticker" style="display:none;"><div class="ticker-label"><img src="black-logo.png" alt="CAMS" onerror="this.parentElement.innerHTML='📢'"></div><div class="ticker-track"><div class="ticker-content" id="ticker-content"></div></div></div>
       <div class="tab active" id="tab-dashboard">
@@ -756,31 +756,54 @@ function removeLogo(id){var f=LOGO_FIELDS[id],el=document.getElementById(id);f.f
 // unfiltered while ticked, as the top bar will show it.
 function previewLogoColours(prefix){var cb=document.getElementById(prefix+'-logo-keep-colours'),el=document.getElementById(prefix+'-logo-full'),img=el&&el.querySelector('.logo-preview-dark img');if(img)img.style.filter=cb&&cb.checked?'none':'';}
 async function logoPayload(prefix,body){for(var kind of['full','icon']){var f=LOGO_FIELDS[prefix+'-logo-'+kind];if(!f)continue;if(f.pending)await f.pending;if(f.value!==undefined)body[kind==='full'?'logo_full_url':'logo_url']=f.value;}var kc=document.getElementById(prefix+'-logo-keep-colours');if(kc)body.logo_keep_colours=kc.checked;return body;}
-// ---- First-login walkthrough (client users) ----
+// ---- First-login walkthrough (clients and staff) ----
 // Unskippable on first login: a dimmed layer blocks the page, focus stays in
 // the card, and only Finish (after ticking the checkbox) ends it, which
-// records completion on the server. "Replay tutorial" runs the same steps
-// with a Close button and never touches the server. GET /api/my-client says
-// whether it's needed; the current step is kept in ccsm_tour_<user id>.
+// records completion on the server. Help (top-right menu) runs the same steps
+// with a Close button and never touches the server. Clients: GET
+// /api/my-client says whether it's needed; staff: GET /api/onboarding. The
+// shared technician login is decided per device instead (ccsm_tour_done_<user
+// id>), so every device using it shows the walkthrough once. The current
+// step is kept in ccsm_tour_<user id>.
 var TOUR=null,TOUR_CHECKED_FOR=null;
 function tourKey(){return'ccsm_tour_'+(currentUser&&currentUser.id);}
 function tourSavedStep(){try{var v=parseInt(localStorage.getItem(tourKey()),10);return isNaN(v)?0:v;}catch(e){return 0;}}
 function tourSaveStep(i){try{localStorage.setItem(tourKey(),String(i));}catch(e){}}
 function tourForget(){try{localStorage.removeItem(tourKey());}catch(e){}}
-function tourSteps(){var admin=currentUser&&currentUser.role==='client_admin';return[
+function tourDeviceKey(){return'ccsm_tour_done_'+(currentUser&&currentUser.id);}
+function tourDeviceDone(){try{return!!localStorage.getItem(tourDeviceKey());}catch(e){return false;}}
+function tourMarkDevice(){try{localStorage.setItem(tourDeviceKey(),new Date().toISOString());}catch(e){}}
+function tourSteps(){return isClientLogin()?clientTourSteps():staffTourSteps();}
+// Staff: admins get every step; the shared technician login skips admin-only ones.
+function staffTourSteps(){return[
+  {title:'Welcome to CAMS',text:'CAMS is where E-Tech keeps track of every client\'s security systems: their devices, service requests, the support inbox and monthly reports. This quick tour shows you around.'},
+  {target:['#tab-dashboard .stats-grid'],title:'Dashboard',text:'System health, active alarms, offline devices and open service requests across all clients at a glance. Further down are recent activity and the latest service requests.'},
+  {admin:true,target:['#clients-section-label','#client-dropdowns-container'],menu:true,title:'Choosing a client',text:'Click a client to list its device tabs: Cameras, Access Control, Compute, Control Center, Networking, Software and Intrusion. Open one to see that client\'s devices. Right-click a client to edit or delete it.'},
+  {admin:true,title:'Devices',text:'Device lists are grouped by zone: click a zone to open or close it. Click a device to open it: edit its details, set Next Service Due (Serviced today sets it three months ahead, then Save), see its History or create a service request. Cameras also keep the camera\'s login (username and password), which only admins can see.'},
+  {admin:true,target:['#add-btn'],title:'Adding a client',text:'The + button creates a service request or adds a client. A new client gets a name, contact details and two logos (full and icon). Tick Keep logo colours on dark themes if the logo shouldn\'t turn white on dark themes.'},
+  {admin:true,title:'Importing and exporting',text:'Each device tab has CSV buttons: Template downloads an empty file with the right columns, Import CSV adds rows to the client selected in the sidebar, and Export CSV downloads the list for the selected client, or for everyone.'},
+  {target:['#tab-service.active .sr-toolbar','#nav .nav-item[data-tab="service"]'],firstVisible:true,menu:true,title:'Service requests',text:'Create a request from the + button. Search and filter the list, and open a request to see its timeline, change its status or priority, and assign one or more technicians. To transfer a request, change who it\'s assigned to. Tick several to change their status or assign them in bulk. Every request is also sent to EEST as a support task, and completing the task there closes the request here.'},
+  {target:['#inbox-nav-item'],menu:true,title:'Support Inbox',text:'The support mailbox: read, reply, reply all, forward or write a new email, and turn an email into a service request with Convert to SR.'},
+  {admin:true,target:['#reports-nav-item'],menu:true,title:'Reports',text:'Every client\'s monthly report is stored here: generate one, view it, see who it went to and resend it. Recipients sets who gets each client\'s reports and the daily expiry alerts. Expiring soon lists warranties and MSAs due within 60 days.'},
+  {admin:true,target:['#users-nav-item'],menu:true,title:'Users and invites',text:'Invite someone by email as a client admin or client user. A client user only sees the zones you give them under Zones. You can also send a password reset, reset their walkthrough, disable or remove them.'},
+  {admin:true,target:['#files-nav-item'],menu:true,title:'Activity log',text:'Files & Logs has the activity log: who signed in, and who created, changed, imported or deleted what, and when.'},
+  {target:['#theme-toggle-btn'],title:'Theme and logout',text:'Choose Dark, Light or Jet black here. Your choice is remembered. Log out with the button at the bottom of the sidebar.'},
+  {target:['#theme-toggle-btn'],title:'Need help?',text:'Replay this tour any time from Help in this menu. If something in CAMS isn\'t working, email support@e-techsystemsja.com.',last:true}
+].filter(function(s){return isAdmin||!s.admin;});}
+function clientTourSteps(){var admin=currentUser&&currentUser.role==='client_admin';return[
   {title:'Welcome to CAMS, '+(userClient||''),text:'CAMS is where you see the health of your security systems and work with E-Tech on any issues. This quick tour shows you around.',logo:true},
   {target:['#tab-dashboard .stats-grid'],title:'Your systems at a glance',text:'See overall system health, how many devices are online or offline, and your open service requests.'},
   {target:['#dashboard-ticker'],title:'Live updates',text:'This strip shows what needs attention and recent progress, like open requests and recently resolved issues.'},
-  {target:['#clients-section-label','#client-dropdowns-container'],menu:true,title:'Your devices',text:'Browse your cameras, doors and other equipment by type. Open any device to see its details, update its status, or add a comment.'},
+  {target:['#clients-section-label','#client-dropdowns-container'],menu:true,title:'Your devices',text:'Browse your cameras, doors and other equipment by type. Each list is grouped by zone: click a zone to open or close it. Open any device to see its details, including when its next service is due, update its status, or add a comment.'},
   {target:['#add-btn'],title:'Report a problem',text:'Raise a service request whenever something needs attention. Add a clear subject, the site, and a short description, and E-Tech is notified straight away.'},
   {target:['#tab-service.active .sr-toolbar','#nav .nav-item[data-tab="service"]'],firstVisible:true,menu:true,title:'Track your requests',text:'Search and filter your requests, open one to see its full timeline, and you\'ll get an email when it\'s resolved.'},
   admin?{target:['#myteam-nav-item'],menu:true,title:'Your team',text:'Invite colleagues to CAMS and choose which sites each person can see. You can change access or remove someone at any time.'}
        :{title:'Your access',text:'You can see the sites your administrator gave you access to. Ask them if you need access to more.'},
   {target:['#myreports-nav-item'],menu:true,title:'Your monthly reports',text:'Every month\'s report is saved here, so you can look back or print one any time.'},
   {target:['#theme-toggle-btn'],title:'Make it yours',text:'Choose Dark, Light or Jet black. Your choice is remembered. Log out from the same menu when you\'re done.'},
-  {title:'Need help?',text:'Email support@e-techsystemsja.com, or raise a service request and the E-Tech team will pick it up.',last:true}
+  {target:['#theme-toggle-btn'],title:'Need help?',text:'Replay this tour any time from Help in this menu. For anything else, email support@e-techsystemsja.com, or raise a service request and the E-Tech team will pick it up.',last:true}
 ];}
-function maybeStartTour(){if(!currentUser||(currentUser.role!=='client_admin'&&currentUser.role!=='client_user')||TOUR||TOUR_CHECKED_FOR===currentUser.id)return;var uid=currentUser.id;TOUR_CHECKED_FOR=uid;apiCall('/my-client').then(function(c){if(c&&c.onboarding_required&&currentUser&&currentUser.id===uid&&!TOUR)setTimeout(function(){if(currentUser&&currentUser.id===uid)startTour(false);},300);}).catch(function(){TOUR_CHECKED_FOR=null;});}
+function maybeStartTour(){if(!currentUser||TOUR||TOUR_CHECKED_FOR===currentUser.id)return;var role=currentUser.role,client=isClientLogin();if(!client&&role!=='admin'&&role!=='technician')return;var uid=currentUser.id;TOUR_CHECKED_FOR=uid;var go=function(){if(currentUser&&currentUser.id===uid&&!TOUR)setTimeout(function(){if(currentUser&&currentUser.id===uid)startTour(false);},300);};if(role==='technician'){if(!tourDeviceDone())go();return;}apiCall(client?'/my-client':'/onboarding?app=dashboard').then(function(c){if(c&&(client?c.onboarding_required:c.required))go();}).catch(function(){TOUR_CHECKED_FOR=null;});}
 function tourVisible(el){if(!el||!el.getClientRects().length)return false;var r=el.getBoundingClientRect(),cs=getComputedStyle(el);return r.width>0&&r.height>0&&cs.visibility!=='hidden'&&cs.display!=='none';}
 function tourTargets(step){var els=(step.target||[]).map(function(q){return document.querySelector(q);}).filter(tourVisible);return step.firstVisible?els.slice(0,1):els;}
 function startTour(replay){
@@ -846,7 +869,7 @@ function tourPosition(scroll){
   card.style.left=Math.round(x)+'px';card.style.top=Math.round(y)+'px';
 }
 function tourFinish(){var t=TOUR,q=function(c){return t.root.querySelector(c);},next=q('.tour-next');if(!q('.tour-ack-box').checked||next.disabled)return;next.disabled=true;next.textContent='Finishing…';q('.tour-error').textContent='';
-  apiCall('/onboarding/complete',{method:'POST',body:JSON.stringify({acknowledged:true})}).then(function(){tourForget();closeTour();toast('You\'re all set.','success');},function(err){if(TOUR!==t)return;q('.tour-error').textContent=(err.message||'Something went wrong.')+' Please try again.';next.disabled=false;next.textContent='Finish';next.focus();});}
+  apiCall('/onboarding/complete',{method:'POST',body:JSON.stringify({acknowledged:true,app:'dashboard'})}).then(function(){tourForget();tourMarkDevice();closeTour();toast('You\'re all set.','success');},function(err){if(TOUR!==t)return;q('.tour-error').textContent=(err.message||'Something went wrong.')+' Please try again.';next.disabled=false;next.textContent='Finish';next.focus();});}
 // ---- Reports ----
 // Admin: Tools → Reports lists every stored monthly report with its delivery
 // log, and can generate, resend and choose recipients. Client logins: Reports
