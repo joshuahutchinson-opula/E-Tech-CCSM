@@ -680,7 +680,7 @@ app.post('/api/auth/microsoft-callback', async (req, res) => {
 
 app.get('/api/dashboard/stats', authMiddleware, async (req, res) => {
   if (!dbConnected) {
-    return res.json({ health: 100, alarms: 0, offline_devices: 0, open_srs: 0, total_devices: 0, online_devices: 0 });
+    return res.json({ health: 100, service_due: 0, service_overdue: 0, offline_devices: 0, open_srs: 0, total_devices: 0, online_devices: 0 });
   }
   
   try {
@@ -708,10 +708,12 @@ app.get('/api/dashboard/stats', authMiddleware, async (req, res) => {
     const offline = devices.filter(d => !isOnline(d)).length;
     const online = totalDevices - offline;
     const health = totalDevices > 0 ? Math.round((online / totalDevices) * 100) : 100;
+    const due = await serviceDueRows(req);
 
     res.json({ 
       health, 
-      alarms: 0, 
+      service_due: due.length,
+      service_overdue: due.filter(r => r.overdue).length,
       offline_devices: offline, 
       open_srs: srs.rowCount, 
       total_devices: totalDevices, 
@@ -719,7 +721,31 @@ app.get('/api/dashboard/stats', authMiddleware, async (req, res) => {
     });
   } catch (err) {
     console.error('Dashboard stats error:', err);
-    res.json({ health: 100, alarms: 0, offline_devices: 0, open_srs: 0, total_devices: 0, online_devices: 0 });
+    res.json({ health: 100, service_due: 0, service_overdue: 0, offline_devices: 0, open_srs: 0, total_devices: 0, online_devices: 0 });
+  }
+});
+
+// Assets whose next_service_due has passed or falls within the next 14 days,
+// scoped like the dashboard stats: admin sees every client, other roles only
+// their client_id, and a client_user only their zones. Overdue (earliest) first.
+async function serviceDueRows(req) {
+  const all = req.user.role === 'admin';
+  const union = SERVICE_DUE_TABLES.map(t => `SELECT '${t}' AS type, id, name::text AS name, zone::text AS zone, client_id, next_service_due FROM ${t}
+    WHERE next_service_due IS NOT NULL AND next_service_due <= CURRENT_DATE + 14${all ? '' : ' AND client_id = $1'}`).join('\n    UNION ALL ');
+  const result = await pool.query(`SELECT s.type, s.id, s.name, s.zone, c.name AS client, s.next_service_due,
+    s.next_service_due < CURRENT_DATE AS overdue
+    FROM (${union}) s LEFT JOIN clients c ON c.id = s.client_id
+    ORDER BY s.next_service_due, c.name, s.zone, s.name`, all ? [] : [req.user.client_id]);
+  return withServiceDue(filterByZoneAccess(result.rows, req));
+}
+
+app.get('/api/dashboard/service-due', authMiddleware, async (req, res) => {
+  if (!dbConnected) return res.json([]);
+  try {
+    res.json((await serviceDueRows(req)).slice(0, 500));
+  } catch (err) {
+    console.error('Service due list error:', err);
+    res.json([]);
   }
 });
 
