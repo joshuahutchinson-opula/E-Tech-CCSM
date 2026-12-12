@@ -942,7 +942,7 @@ app.post('/api/import/software', authMiddleware, async (req, res) => {
     if (!clientIds) return;
     for (const [idx, sw] of software.entries()) {
       await pool.query(`INSERT INTO software (client_id, name, vendor, version, license_type, status, expiry_date, warranty_expiry, comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [clientIds[idx], sw.name||'', sw.vendor||'', sw.version||'', sw.license_type||'', sw.status||'Good', sw.expiry_date||null, sw.warranty_expiry||null, sw.comments||'']);
+        [clientIds[idx], sw.name||'', sw.vendor||'', sw.version||'', sw.license_type||'', sw.status||'Good', sw.msa_start||sw.expiry_date||null, sw.msa_expires||sw.warranty_expiry||null, sw.comments||'']);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(software);
@@ -1274,12 +1274,14 @@ const EXPORT_TYPES = {
   intrusion: { table: 'intrusion', order: 'zone,name', zoned: true, columns: ['name','zone','status','module','sensor_type','ip_address','warranty_expiry','comments','next_service_due'] },
   stations: { table: 'stations', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','apps','ip_address','install_date','warranty_expiry','next_service_due'] },
   monitors: { table: 'monitors', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','size','install_date','warranty_expiry','next_service_due'] },
-  software: { table: 'software', order: 'name', zoned: false, columns: ['name','vendor','version','license_type','status','expiry_date','warranty_expiry','comments'] },
+  software: { table: 'software', order: 'name', zoned: false, columns: ['name','vendor','version','license_type','status','msa_start','msa_expires','comments'],
+    // Shown as MSA Start / MSA Expires; the columns are still expiry_date / warranty_expiry.
+    source: { msa_start: 'expiry_date', msa_expires: 'warranty_expiry' } },
   servicerequests: { table: 'service_requests', order: 'created_at DESC', zoned: false, file: 'service-requests', columns: ['sr_id','client','site','subject','category','priority','assigned_to','status','notes','received'] },
 };
 const EXPORT_LINK_TTL_MS = 60 * 1000;
 const exportLinks = new Map(); // token -> { type, template, filename, csv, expires }
-const EXPORT_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry', 'install_date', 'expiry_date', 'date_cleaned', 'received', 'next_service_due']);
+const EXPORT_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry', 'install_date', 'expiry_date', 'msa_start', 'msa_expires', 'date_cleaned', 'received', 'next_service_due']);
 const exportJamaicaDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit' });
 
 // Dates go out as YYYY-MM-DD. pg reads a DATE column as local midnight, so a
@@ -3822,10 +3824,10 @@ async function retryFailedReportDeliveries() {
 }
 
 // ============================================================
-// WARRANTY & LICENCE EXPIRY ALERTS
+// WARRANTY & MSA EXPIRY ALERTS
 // ============================================================
 // Daily from 8:00 AM Jamaica (the hourly checker below, so a missed 8:00 is
-// caught up): any item whose warranty or licence is 60 or fewer days away
+// caught up): any item whose warranty or software MSA is 60 or fewer days away
 // gets one alert at 60 days and one at 30, each recorded in
 // expiry_alerts_sent against that expiry date — so a changed date starts
 // fresh. An item already inside a window gets only its most urgent
@@ -3846,8 +3848,9 @@ const EXPIRY_SOURCES = [
   { table: 'intrusion', type: 'Intrusion point', column: 'warranty_expiry', kind: 'warranty' },
   { table: 'stations', type: 'Station', column: 'warranty_expiry', kind: 'warranty' },
   { table: 'monitors', type: 'Monitor', column: 'warranty_expiry', kind: 'warranty' },
-  { table: 'software', type: 'Software', column: 'expiry_date', kind: 'licence' },
-  { table: 'software', type: 'Software', column: 'warranty_expiry', kind: 'warranty' },
+  // Software MSA Expires (warranty_expiry). MSA Start (expiry_date) is a start
+  // date, not an expiry, so it isn't checked.
+  { table: 'software', type: 'Software', column: 'warranty_expiry', kind: 'warranty', label: 'MSA expires' },
 ];
 
 function ymdString(y, m, d) {
@@ -3885,7 +3888,7 @@ function formatYmd(ymd) {
   return new Date(ymd + 'T12:00:00Z').toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' });
 }
 
-// Every warranty and licence date that parses, with days left from today.
+// Every warranty and MSA expiry date that parses, with days left from today.
 // Rows are read as JSON so a missing column or a text date never breaks it.
 async function loadExpiryItems(today) {
   const clients = await pool.query('SELECT id, name FROM clients');
@@ -3911,7 +3914,7 @@ async function loadExpiryItems(today) {
         asset_table: src.table, asset_id: r.id, client_id: r.client_id ?? null,
         client_name: clientNames[r.client_id] || r.client || 'Unknown client',
         name: (r.name || `${src.type} #${r.id}`) + (src.part ? ` — ${src.part} warranty` : ''), type: src.type, site: r.zone || r.site || '',
-        kind: src.kind, expiry_date: expiry, days_left: daysUntil(today, expiry)
+        kind: src.kind, label: src.label || 'Warranty', expiry_date: expiry, days_left: daysUntil(today, expiry)
       });
     }
   }
@@ -3927,7 +3930,7 @@ function expiryTableHtml(items) {
   let html = `<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%;margin-top:12px;">
       <tr style="background:#f0f0f0;"><th>Name</th><th>Type</th><th>Site</th><th>Expiring</th><th>Expiry date</th><th>Days left</th></tr>`;
   for (const i of items) {
-    html += `<tr><td>${escapeHtml(i.name)}</td><td>${escapeHtml(i.type)}</td><td>${escapeHtml(i.site || '—')}</td><td>${i.kind === 'licence' ? 'Licence' : 'Warranty'}</td><td>${escapeHtml(formatYmd(i.expiry_date))}</td><td>${i.days_left === 0 ? 'Today' : i.days_left}</td></tr>`;
+    html += `<tr><td>${escapeHtml(i.name)}</td><td>${escapeHtml(i.type)}</td><td>${escapeHtml(i.site || '—')}</td><td>${escapeHtml(i.label)}</td><td>${escapeHtml(formatYmd(i.expiry_date))}</td><td>${i.days_left === 0 ? 'Today' : i.days_left}</td></tr>`;
   }
   return html + '</table>';
 }
@@ -3937,17 +3940,17 @@ function buildExpiryDigest(clientName, items, today) {
   let body;
   if (clientName) {
     body = `<p><strong>Client:</strong> ${escapeHtml(clientName)}</p>
-      <p>These warranties and licences expire soon:</p>
+      <p>These warranties and MSAs expire soon:</p>
       ${expiryTableHtml(items)}`;
   } else {
     const groups = {};
     for (const i of items) (groups[i.client_name] = groups[i.client_name] || []).push(i);
-    body = `<p>Warranties and licences reaching 60 or 30 days left today, across all clients:</p>` +
+    body = `<p>Warranties and MSAs reaching 60 or 30 days left today, across all clients:</p>` +
       Object.keys(groups).sort((a, b) => a.localeCompare(b)).map(name => `<h3 style="color:#1a3a5c;">${escapeHtml(name)}</h3>${expiryTableHtml(groups[name])}`).join('');
   }
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:650px;margin:0 auto;">
-      <h2 style="color:#1a3a5c;">Warranty &amp; licence reminders</h2>
+      <h2 style="color:#1a3a5c;">Warranty &amp; MSA reminders</h2>
       <p><strong>Date:</strong> ${escapeHtml(formatYmd(today))}</p>
       ${body}
       <p>Contact E-Tech to discuss renewals.</p>
@@ -3955,9 +3958,9 @@ function buildExpiryDigest(clientName, items, today) {
       <p style="color:#666;font-size:12px;">— E-Tech Systems Support</p>
     </div>`;
   return {
-    subject: `[CAMS] Warranty & licence reminders — ${clientName || 'All clients'}`,
+    subject: `[CAMS] Warranty & MSA reminders — ${clientName || 'All clients'}`,
     html,
-    summary: { date: today, items: items.length, warranty: items.filter(i => i.kind !== 'licence').length, licence: items.filter(i => i.kind === 'licence').length }
+    summary: { date: today, items: items.length, warranty: items.filter(i => i.label === 'Warranty').length, msa: items.filter(i => i.label === 'MSA expires').length }
   };
 }
 
@@ -4359,7 +4362,7 @@ app.post('/api/reports/generate', authMiddleware, requireAdmin, async (req, res)
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// Every warranty or licence expiring within 60 days, across all clients.
+// Every warranty or MSA expiring within 60 days, across all clients.
 app.get('/api/reports/expiring', authMiddleware, requireAdmin, async (req, res) => {
   try {
     const { items, skipped } = await loadExpiryItems(jamaicaToday());
