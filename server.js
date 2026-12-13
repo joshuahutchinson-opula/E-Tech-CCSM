@@ -194,6 +194,10 @@ pool.connect((err, client, release) => {
     runSchema(CAMERA_LOGIN_SCHEMA)
       .then(() => { console.log('✅ Camera login columns ready'); return moveCameraLoginsFromComments(); })
       .catch(e => console.error('❌ Could not set up camera login columns:', e.message));
+    // EEST client and zone links, and the EEST outbox (also in migrations/014).
+    runSchema(EEST_LINK_SCHEMA)
+      .then(() => { console.log('✅ EEST link columns ready'); return runEestOutbox(); })
+      .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -213,6 +217,8 @@ pool.connect((err, client, release) => {
 
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
+// EEST's key-checked aliases of existing routes (see EEST LINK below).
+app.use(eestPassthrough);
 // The app folder is served as static files, so server-only files are
 // refused first (404), matched on the decoded, normalised path, any case.
 const SERVER_ONLY_PATHS = /^\/(?:server\.js|package\.json|package-lock\.json|(?:migrations|node_modules|uploads|\.github)(?:\/|$))|\.(?:md|sql)$/i;
@@ -438,6 +444,8 @@ async function loadFreshUserPermissions(decoded) {
 }
 
 async function authMiddleware(req, res, next) {
+  // Already checked against the EEST integration key (eestPassthrough).
+  if (req.eestIntegration) { req.user = req.eestIntegration; return next(); }
   const authHeader = req.headers.authorization;
   if (!authHeader) {
     return res.status(401).json({ error: 'No token provided' });
@@ -1457,6 +1465,350 @@ app.patch('/api/assets/:type/:id', authMiddleware, async (req, res) => {
 });
 
 // ============================================================
+// EEST LINK (INT-0, INT-1)
+// ============================================================
+// The two servers trust each other through one shared key, sent as
+// X-Integration-Key (EEST_INTEGRATION_KEY, or CAMS_INTEGRATION_KEY), compared
+// in constant time; 503 while it isn't set. EEST calls the routes under
+// /api/integrations/eest/ with it (never a CAMS login). Every action taken
+// for EEST is in the activity log as "<who> (via EEST)".
+//
+// One client list: EEST owns the client record (name, sites). Each CAMS
+// client stores its EEST client id (clients.eest_client_id) and each zone its
+// EEST site id (zones.eest_site_id). A client or zone created in CAMS is sent
+// to EEST, linked; one EEST already has under that name waits for an admin to
+// match it in EEST (nothing links by name on its own).
+//
+// Calls to EEST go through eest_outbox: queued, sent within a minute, retried
+// with backoff, and shown with any error on Files & Logs (admins). A user's
+// save never waits for EEST.
+
+function eestKey() { return process.env.EEST_INTEGRATION_KEY || process.env.CAMS_INTEGRATION_KEY || ''; }
+function eestBase() { return String(process.env.EEST_URL || process.env.EEST_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, ''); }
+const sha256Buf = s => crypto.createHash('sha256').update(String(s)).digest();
+
+// Checks X-Integration-Key; sends the error and returns false when it's
+// missing or wrong. Hashing both sides first keeps the compare constant-time
+// whatever the lengths.
+function checkEestKey(req, res) {
+  const key = eestKey();
+  if (!key) { res.status(503).json({ error: "The EEST integration isn't configured" }); return false; }
+  if (!crypto.timingSafeEqual(sha256Buf(req.get('x-integration-key') || ''), sha256Buf(key))) { res.status(401).json({ error: 'Invalid integration key' }); return false; }
+  return true;
+}
+// Who did it in EEST (X-Acting-User, URI-encoded), for the activity log.
+function eestActor(req) {
+  let who = '';
+  try { who = decodeURIComponent(req.get('x-acting-user') || ''); } catch (e) { who = ''; }
+  who = who.replace(/[\r\n]/g, ' ').trim().slice(0, 80);
+  return (who || 'EEST') + ' (via EEST)';
+}
+// EEST acts as a CAMS admin on these routes only.
+function eestIntegrationUser(req) { return { username: eestActor(req), role: 'admin', via: 'EEST' }; }
+function eestAuth(req, res, next) {
+  if (!checkEestKey(req, res)) return;
+  req.eestIntegration = eestIntegrationUser(req);
+  req.user = req.eestIntegration;
+  next();
+}
+
+// Existing CAMS routes EEST may use with the key, reached as
+// /api/integrations/eest/<path>: the request is checked here, then handed on
+// to the normal /api/<path> route (authMiddleware lets it through as EEST).
+const EEST_PASSTHROUGH = [
+  ['GET', /^\/service-requests$/],
+  ['PUT', /^\/service-requests\/\d+$/],
+  ['GET', /^\/zones$/],
+  ['GET', /^\/zones\/discover$/],
+  ['POST', /^\/import\/(cameras|doors|servers|switches|software|stations|monitors|intrusion|storage)$/],
+];
+function eestPassthrough(req, res, next) {
+  if (!req.path.startsWith('/api/integrations/eest/')) return next();
+  const sub = req.path.slice('/api/integrations/eest'.length);
+  if (!EEST_PASSTHROUGH.some(([m, re]) => m === req.method && re.test(sub))) return next();
+  if (!checkEestKey(req, res)) return;
+  req.eestIntegration = eestIntegrationUser(req);
+  req.url = '/api' + req.url.slice('/api/integrations/eest'.length);
+  next();
+}
+
+// ---- Clients ----
+app.get('/api/integrations/eest/clients', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const rows = (await pool.query('SELECT id, name, eest_client_id FROM clients ORDER BY LOWER(name)')).rows;
+    res.json(rows.map(r => ({ id: r.id, name: r.name, eest_client_id: r.eest_client_id || null })));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST { name, eest_client_id } — a client created in EEST. Returns the CAMS
+// client it's linked to; 409 (needs_match) when CAMS already has a client by
+// that name, for an admin to match in EEST.
+app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 200) : '';
+  const eestId = typeof req.body.eest_client_id === 'string' ? req.body.eest_client_id.trim() : '';
+  if (!name || !eestId) return res.status(400).json({ error: 'name and eest_client_id are required' });
+  try {
+    const linked = (await pool.query('SELECT id, name FROM clients WHERE eest_client_id=$1', [eestId])).rows[0];
+    if (linked) return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId });
+    const same = (await pool.query('SELECT id, eest_client_id FROM clients WHERE LOWER(TRIM(name))=LOWER($1) LIMIT 1', [name])).rows[0];
+    if (same) return res.status(409).json({ error: `CAMS already has a client called ${name}. Match it in EEST (Clients › CAMS).`, needs_match: true, cams_client_id: same.id });
+    const created = (await pool.query('INSERT INTO clients (name, eest_client_id) VALUES ($1, $2) RETURNING id, name', [name, eestId])).rows[0];
+    await logActivity(created.id, req.user.username, 'Created', 'Client ' + name + ' added');
+    res.json({ id: created.id, name: created.name, eest_client_id: eestId });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// PUT { name?, eest_client_id? } — EEST renames the client (it owns the name),
+// or links / unlinks it (eest_client_id null) after an admin's match.
+app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Bad client id' });
+  const has = k => Object.prototype.hasOwnProperty.call(req.body, k);
+  const newName = has('name') ? String(req.body.name || '').trim().slice(0, 200) : undefined;
+  if (newName !== undefined && !newName) return res.status(400).json({ error: 'Client name is required' });
+  const eestId = has('eest_client_id') ? (req.body.eest_client_id ? String(req.body.eest_client_id).trim() : null) : undefined;
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const cur = (await db.query('SELECT id, name, eest_client_id FROM clients WHERE id=$1 FOR UPDATE', [id])).rows[0];
+    if (!cur) { await db.query('ROLLBACK'); return res.status(404).json({ error: 'Client not found' }); }
+    const renaming = newName !== undefined && newName !== cur.name;
+    if (renaming && (await db.query('SELECT 1 FROM clients WHERE LOWER(name)=LOWER($1) AND id<>$2 LIMIT 1', [newName, id])).rowCount) {
+      await db.query('ROLLBACK'); return res.status(409).json({ error: 'Another CAMS client already has that name' });
+    }
+    if (eestId) await db.query('UPDATE clients SET eest_client_id=NULL WHERE eest_client_id=$1 AND id<>$2', [eestId, id]);
+    if (renaming) {
+      await db.query('UPDATE clients SET name=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2', [newName, id]);
+      await db.query('UPDATE service_requests SET client=$1 WHERE client=$2', [newName, cur.name]);
+    }
+    if (eestId !== undefined) await db.query('UPDATE clients SET eest_client_id=$1 WHERE id=$2', [eestId, id]);
+    await db.query('COMMIT');
+    if (renaming) await logActivity(id, req.user.username, 'Updated', `Client ${cur.name} renamed to ${newName}`);
+    if (eestId !== undefined && eestId !== (cur.eest_client_id || null)) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} ${eestId ? 'linked to' : 'unlinked from'} its EEST client`);
+    res.json({ id, name: renaming ? newName : cur.name, eest_client_id: eestId !== undefined ? eestId : cur.eest_client_id || null });
+  } catch (err) {
+    await db.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') return res.status(409).json({ error: 'Another CAMS client already has that name' });
+    res.status(500).json({ error: err.message });
+  } finally { db.release(); }
+});
+
+// ---- Zones (EEST sites) ----
+const EEST_ZONE_TABLES = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors'];
+
+// The client's zones with their EEST site links.
+app.get('/api/integrations/eest/zone-links', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const clientId = Number(req.query.client_id);
+  if (!Number.isInteger(clientId) || clientId <= 0) return res.status(400).json({ error: 'client_id required' });
+  try { res.json((await pool.query('SELECT id, name, eest_site_id FROM zones WHERE client_id=$1 ORDER BY name', [clientId])).rows); }
+  catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST { client_id, name, eest_site_id } — a site created or renamed in EEST.
+// The zone already linked to that site is renamed; otherwise a zone of that
+// name is linked, or a new one created.
+app.post('/api/integrations/eest/zones', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const clientId = Number(req.body.client_id);
+  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 200) : '';
+  const siteId = typeof req.body.eest_site_id === 'string' ? req.body.eest_site_id.trim() : '';
+  if (!Number.isInteger(clientId) || clientId <= 0 || !name || !siteId) return res.status(400).json({ error: 'client_id, name and eest_site_id are required' });
+  try {
+    if (!(await pool.query('SELECT 1 FROM clients WHERE id=$1', [clientId])).rowCount) return res.status(404).json({ error: 'Client not found' });
+    const linked = (await pool.query('SELECT id, name FROM zones WHERE eest_site_id=$1', [siteId])).rows[0];
+    if (linked) {
+      if (linked.name !== name) await renameZone(clientId, linked.id, linked.name, name, req.user.username);
+      return res.json({ id: linked.id, client_id: clientId, name, eest_site_id: siteId });
+    }
+    const same = (await pool.query('SELECT id, eest_site_id FROM zones WHERE client_id=$1 AND LOWER(TRIM(name))=LOWER($2) LIMIT 1', [clientId, name])).rows[0];
+    if (same && !same.eest_site_id) {
+      await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2', [siteId, same.id]);
+      await logActivity(clientId, req.user.username, 'Updated', `Zone ${name} linked to its EEST site`);
+      return res.json({ id: same.id, client_id: clientId, name, eest_site_id: siteId });
+    }
+    if (same) return res.status(409).json({ error: `Zone ${name} is already linked to another EEST site` });
+    const created = (await pool.query('INSERT INTO zones (client_id, name, eest_site_id) VALUES ($1, $2, $3) RETURNING id', [clientId, name, siteId])).rows[0];
+    await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
+    res.json({ id: created.id, client_id: clientId, name, eest_site_id: siteId });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// PUT { eest_site_id } — links (or with null, unlinks) an existing zone.
+app.put('/api/integrations/eest/zones/:id', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const siteId = req.body.eest_site_id ? String(req.body.eest_site_id).trim() : null;
+  try {
+    const zone = (await pool.query('SELECT id, client_id, name FROM zones WHERE id=$1', [req.params.id])).rows[0];
+    if (!zone) return res.status(404).json({ error: 'Zone not found' });
+    if (siteId) await pool.query('UPDATE zones SET eest_site_id=NULL WHERE eest_site_id=$1 AND id<>$2', [siteId, zone.id]);
+    await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2', [siteId, zone.id]);
+    await logActivity(zone.client_id, req.user.username, 'Updated', `Zone ${zone.name} ${siteId ? 'linked to' : 'unlinked from'} its EEST site`);
+    res.json({ id: zone.id, client_id: zone.client_id, name: zone.name, eest_site_id: siteId });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST { client_id, name } — a zone EEST's "Send to CAMS" needs that isn't
+// linked to a site (typed in on the send). Like a zone added in CAMS, it's
+// then sent back to EEST as a site.
+app.post('/api/integrations/eest/zones/create', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const clientId = Number(req.body.client_id);
+  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+  if (!Number.isInteger(clientId) || clientId <= 0 || !name) return res.status(400).json({ error: 'client_id and name required' });
+  try {
+    const result = await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING RETURNING *', [clientId, name]);
+    if (result.rows[0]) {
+      await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
+      queueEest('zone', result.rows[0].id);
+    }
+    res.json(result.rows[0] || { client_id: clientId, name });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// A zone's name is also the free-text zone on its assets, so a rename moves
+// them too (and any user zone grants that name it).
+async function renameZone(clientId, zoneId, oldName, newName, who) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    if ((await db.query('SELECT 1 FROM zones WHERE client_id=$1 AND name=$2 AND id<>$3', [clientId, newName, zoneId])).rowCount) throw Object.assign(new Error(`Zone ${newName} already exists`), { status: 409 });
+    await db.query('UPDATE zones SET name=$1 WHERE id=$2', [newName, zoneId]);
+    for (const t of EEST_ZONE_TABLES) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [newName, clientId, oldName]);
+    await db.query('COMMIT');
+  } catch (err) { await db.query('ROLLBACK').catch(() => {}); throw err; } finally { db.release(); }
+  await logActivity(clientId, who, 'Updated', `Zone ${oldName} renamed to ${newName}`);
+}
+
+// ---- Outbox: calls from CAMS to EEST ----
+// kind 'client' / 'zone': send a CAMS-created client or zone to EEST and
+// store the EEST id it comes back with. kind 'sr': a service request created
+// or changed (EEST keeps one support task per SR). Rows are keyed by what
+// they refer to, so several changes before a send go as one, with the latest
+// data read at send time.
+const EEST_MAX_ATTEMPTS = 12;
+let eestOutboxRunning = false;
+
+function queueEest(kind, ref) {
+  if (!dbConnected || !eestBase() || !eestKey()) return;
+  pool.query(`INSERT INTO eest_outbox (kind, ref) VALUES ($1, $2) ON CONFLICT (kind, ref) WHERE status = 'pending' DO UPDATE SET next_try_at = CURRENT_TIMESTAMP`, [kind, String(ref)])
+    .then(() => setImmediate(runEestOutbox))
+    .catch(err => console.error(`Couldn't queue ${kind} ${ref} for EEST:`, err.message));
+}
+
+class EestCallError extends Error { constructor(msg, permanent) { super(msg); this.permanent = permanent; } }
+async function callEest(method, p, body) {
+  let r;
+  try {
+    r = await fetch(eestBase() + '/api/integrations/cams' + p, {
+      method, headers: { 'Content-Type': 'application/json', 'X-Integration-Key': eestKey() },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) { throw new EestCallError(`Couldn't reach EEST (${err.message})`, false); }
+  let data = {};
+  try { data = await r.json(); } catch (e) { data = {}; }
+  // 4xx other than 401/408/429 won't fix themselves by retrying.
+  if (!r.ok) throw new EestCallError((data && data.error) || `EEST returned ${r.status}`, r.status >= 400 && r.status < 500 && ![401, 408, 429].includes(r.status));
+  return data;
+}
+
+const EEST_SENDERS = {
+  async client(ref) {
+    const c = (await pool.query('SELECT id, name, eest_client_id FROM clients WHERE id=$1', [ref])).rows[0];
+    if (!c || c.eest_client_id) return;
+    const r = await callEest('POST', '/clients', { cams_client_id: c.id, name: c.name });
+    if (r && r.eest_client_id) {
+      await pool.query('UPDATE clients SET eest_client_id=$1 WHERE id=$2 AND eest_client_id IS NULL', [r.eest_client_id, c.id]);
+      await logActivity(c.id, 'CAMS', 'Updated', `Client ${c.name} sent to EEST and linked`);
+    }
+  },
+  async zone(ref) {
+    const z = (await pool.query('SELECT z.id, z.name, z.eest_site_id, z.client_id, c.eest_client_id FROM zones z JOIN clients c ON c.id = z.client_id WHERE z.id=$1', [ref])).rows[0];
+    if (!z || z.eest_site_id) return;
+    if (!z.eest_client_id) throw new EestCallError("Its client isn't linked to EEST yet", false);
+    const r = await callEest('POST', '/sites', { cams_client_id: z.client_id, cams_zone_id: z.id, name: z.name });
+    if (r && r.eest_site_id) {
+      await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2 AND eest_site_id IS NULL', [r.eest_site_id, z.id]);
+      await logActivity(z.client_id, 'CAMS', 'Updated', `Zone ${z.name} sent to EEST and linked`);
+    }
+  },
+  async sr(ref) {
+    const sr = (await pool.query('SELECT * FROM service_requests WHERE id=$1', [ref])).rows[0];
+    if (!sr) return;
+    await callEest('POST', '/service-requests', {
+      id: sr.id, sr_id: sr.sr_id, client_id: sr.client_id, client: sr.client, site: sr.site, category: sr.category,
+      subject: sr.subject, body: sr.body, priority: sr.priority, status: sr.status, created_by: sr.created_by,
+      assigned_to: sr.assigned_to, url: process.env.APP_URL || 'https://e-tech-cams.up.railway.app'
+    });
+  },
+};
+
+async function runEestOutbox() {
+  if (eestOutboxRunning || !dbConnected || !eestBase() || !eestKey()) return;
+  eestOutboxRunning = true;
+  try {
+    const due = (await pool.query(`SELECT id, kind, ref, attempts FROM eest_outbox WHERE status = 'pending' AND next_try_at <= CURRENT_TIMESTAMP ORDER BY id LIMIT 25`)).rows;
+    for (const row of due) {
+      try {
+        const send = EEST_SENDERS[row.kind];
+        if (!send) throw new EestCallError('Unknown kind ' + row.kind, true);
+        await send(row.ref);
+        await pool.query(`UPDATE eest_outbox SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = NULL, attempts = attempts + 1 WHERE id = $1`, [row.id]);
+        await pool.query(`DELETE FROM eest_outbox WHERE kind = $1 AND ref = $2 AND status = 'failed'`, [row.kind, row.ref]);
+      } catch (err) {
+        const attempts = row.attempts + 1;
+        const failed = err.permanent || attempts >= EEST_MAX_ATTEMPTS;
+        // 1, 2, 4 … minutes, at most 6 hours apart.
+        const waitMin = Math.min(360, Math.pow(2, attempts - 1));
+        await pool.query(`UPDATE eest_outbox SET attempts = $2, last_error = $3, last_error_at = CURRENT_TIMESTAMP, status = $4, next_try_at = CURRENT_TIMESTAMP + ($5 || ' minutes')::interval WHERE id = $1`,
+          [row.id, attempts, String(err.message || err).slice(0, 500), failed ? 'failed' : 'pending', String(waitMin)]);
+        if (failed) console.error(`EEST sync gave up on ${row.kind} ${row.ref}:`, err.message);
+      }
+    }
+    // Sent rows are kept a month for the status page.
+    await pool.query(`DELETE FROM eest_outbox WHERE status = 'sent' AND sent_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`);
+  } catch (err) {
+    console.error('EEST outbox run failed:', err.message);
+  } finally { eestOutboxRunning = false; }
+}
+setInterval(runEestOutbox, 60 * 1000);
+
+// Status for admins (Files & Logs): last successful send, what's waiting, and
+// what gave up, with the error. Never the key.
+app.get('/api/eest-link/status', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const configured = !!(eestBase() && eestKey());
+    const s = (await pool.query(`SELECT MAX(sent_at) AS last_sync, COUNT(*) FILTER (WHERE status = 'pending')::int AS pending, COUNT(*) FILTER (WHERE status = 'failed')::int AS failed FROM eest_outbox`)).rows[0];
+    const problems = (await pool.query(`SELECT o.id, o.kind, o.ref, o.status, o.attempts, o.last_error, o.last_error_at,
+        CASE o.kind WHEN 'client' THEN (SELECT name FROM clients WHERE id::text = o.ref) WHEN 'zone' THEN (SELECT name FROM zones WHERE id::text = o.ref) WHEN 'sr' THEN (SELECT sr_id FROM service_requests WHERE id::text = o.ref) END AS label
+      FROM eest_outbox o WHERE o.status = 'failed' OR (o.status = 'pending' AND o.last_error IS NOT NULL) ORDER BY o.last_error_at DESC NULLS LAST LIMIT 20`)).rows;
+    const links = (await pool.query(`SELECT COUNT(*)::int AS clients, COUNT(eest_client_id)::int AS linked FROM clients`)).rows[0];
+    res.json({ configured, eest_url: eestBase() || null, last_sync: s.last_sync, pending: s.pending, failed: s.failed, problems, clients: links.clients, linked_clients: links.linked });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Puts everything that gave up back in the queue and sends now.
+app.post('/api/eest-link/retry', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    // One row per item: older failures of the same item go, and an item
+    // already waiting is just sent now.
+    await pool.query(`DELETE FROM eest_outbox f WHERE f.status = 'failed' AND (f.id < (SELECT MAX(id) FROM eest_outbox g WHERE g.kind = f.kind AND g.ref = f.ref AND g.status = 'failed')
+      OR EXISTS (SELECT 1 FROM eest_outbox p WHERE p.kind = f.kind AND p.ref = f.ref AND p.status = 'pending'))`);
+    const r = await pool.query(`UPDATE eest_outbox SET status = 'pending', attempts = 0, next_try_at = CURRENT_TIMESTAMP WHERE status IN ('failed', 'pending')`);
+    await logActivity(1, req.user.username, 'Updated', 'EEST link: retried ' + r.rowCount + ' waiting item' + (r.rowCount === 1 ? '' : 's'));
+    runEestOutbox();
+    res.json({ retried: r.rowCount });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ============================================================
 // INSTALLATION (field app ↔ EEST)
 // ============================================================
 // The field app's Installation tab. Each route forwards to EEST's CAMS
@@ -1720,27 +2072,15 @@ app.get('/api/service-requests/search', authMiddleware, async (req, res) => {
 });
 
 // ---- Service requests → EEST support tasks ----
-// Each SR is posted to EEST (Operations Center) whenever it's created or
+// Each SR is sent to EEST (Operations Center) whenever it's created or
 // changes; EEST keeps one support task per SR and closes the SR back through
-// PUT /api/service-requests/:id when the task is completed there. Off unless
-// EEST_URL (or EEST_API_URL) and EEST_INTEGRATION_KEY (or CAMS_INTEGRATION_KEY)
-// are set. Never blocks or fails the CAMS request.
+// PUT /api/integrations/eest/service-requests/:id when the task is completed
+// there. Sent through the EEST outbox (queued and retried; see EEST LINK), so
+// it never blocks or fails the CAMS request. Off unless EEST_URL (or
+// EEST_API_URL) and EEST_INTEGRATION_KEY (or CAMS_INTEGRATION_KEY) are set.
 function notifyEest(sr) {
-  const origin = String(process.env.EEST_URL || process.env.EEST_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
-  const key = process.env.EEST_INTEGRATION_KEY || process.env.CAMS_INTEGRATION_KEY;
-  if (!origin || !key || !sr || !sr.id) return;
-  const body = {
-    id: sr.id, sr_id: sr.sr_id, client_id: sr.client_id, client: sr.client, site: sr.site, category: sr.category,
-    subject: sr.subject, body: sr.body, priority: sr.priority, status: sr.status, created_by: sr.created_by,
-    assigned_to: sr.assigned_to, url: process.env.APP_URL || 'https://e-tech-cams.up.railway.app'
-  };
-  fetch(origin + '/api/integrations/cams/service-requests', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Integration-Key': key },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000)
-  }).then(r => { if (!r.ok) console.error(`EEST didn't take SR ${sr.sr_id}: ${r.status}`); })
-    .catch(err => console.error(`Couldn't send SR ${sr.sr_id} to EEST:`, err.message));
+  if (!sr || !sr.id) return;
+  queueEest('sr', sr.id);
 }
 
 // SR-1000..SR-9999 at random, retried until unused; after 20 clashes it
@@ -2216,6 +2556,7 @@ app.post('/api/clients', authMiddleware, async (req, res) => {
   try {
     const result = await pool.query('INSERT INTO clients (name,email,phone,address,logo_url,logo_full_url,logo_keep_colours) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *', [name,email ?? null,phone,address,req.body.logo_url||null,req.body.logo_full_url||null,req.body.logo_keep_colours === true]);
     await logActivity(1, req.user.username, 'Created', 'Client ' + name + ' added');
+    queueEest('client', result.rows[0].id);
     res.json(result.rows[0]);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -2342,6 +2683,8 @@ app.post('/api/zones', authMiddleware, async (req, res) => {
   if (!clientId || !name) return res.status(400).json({ error: 'client_id and name required' });
   try {
     const result = await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING RETURNING *', [clientId, name]);
+    // A new zone becomes a site in EEST (INT-1).
+    if (result.rows[0]) queueEest('zone', result.rows[0].id);
     res.json(result.rows[0] || { client_id: clientId, name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -3323,6 +3666,28 @@ const SERVICE_DUE_SCHEMA = SERVICE_DUE_TABLES.map(t => `DO $$
       UPDATE ${t} SET next_service_due = (CURRENT_DATE + INTERVAL '3 months')::date WHERE next_service_due IS NULL;
     END IF;
   END $$`);
+
+// Same statements as migrations/014_eest_link.sql. The EEST client and site
+// each CAMS client and zone is linked to, and the queue of calls to EEST.
+const EEST_LINK_SCHEMA = [
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS eest_client_id TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS clients_eest_client_id_key ON clients (eest_client_id) WHERE eest_client_id IS NOT NULL`,
+  `ALTER TABLE zones ADD COLUMN IF NOT EXISTS eest_site_id TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS zones_eest_site_id_key ON zones (eest_site_id) WHERE eest_site_id IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS eest_outbox (
+    id SERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    last_error_at TIMESTAMP,
+    next_try_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at TIMESTAMP
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS eest_outbox_pending_key ON eest_outbox (kind, ref) WHERE status = 'pending'`,
+];
 
 // Same statements as migrations/010_camera_login.sql. Camera login username
 // and password, plain text, seen and changed by admins only.
