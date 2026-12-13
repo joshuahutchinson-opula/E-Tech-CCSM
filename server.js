@@ -2047,6 +2047,151 @@ app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) =>
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ---- One client portal: EEST projects in CAMS (INT-5) ----
+// Client logins (client_admin, client_user) see their client's EEST projects
+// through these routes. CAMS's server calls EEST with the shared key after
+// checking the user belongs to the linked client. EEST never sends prices,
+// costs, suppliers, PO numbers or tracking. A client_user sees projects at
+// their zones and client-wide ones (no site). The project list is cached for a
+// minute. If EEST can't be reached, available is false and the rest of CAMS
+// works as normal.
+const portalProjectCache = new Map(); // eest client id -> { at, data }
+const PORTAL_CACHE_MS = 60 * 1000;
+function portalClientOnly(req, res) {
+  if (req.user.role === 'client_admin' || req.user.role === 'client_user') return true;
+  res.status(403).json({ error: 'Client logins only' });
+  return false;
+}
+// CAMS accounts have no name of their own: the email's first part, tidied
+// ("jane.doe@…" becomes "Jane Doe").
+function nameFromEmail(email) {
+  const local = String(email || '').split('@')[0].replace(/[._-]+/g, ' ').replace(/\d+/g, '').trim();
+  return local ? local.replace(/\b\w/g, ch => ch.toUpperCase()) : String(email || '');
+}
+async function portalEestClient(req) {
+  const c = (await pool.query('SELECT id, name, eest_client_id FROM clients WHERE id=$1', [req.user.client_id])).rows[0];
+  return c && c.eest_client_id && eestBase() && eestKey() ? c : null;
+}
+async function portalProjects(req, fresh) {
+  const c = await portalEestClient(req);
+  if (!c) return { linked: false };
+  const hit = portalProjectCache.get(c.eest_client_id);
+  let data;
+  if (!fresh && hit && Date.now() - hit.at < PORTAL_CACHE_MS) data = hit.data;
+  else {
+    try {
+      data = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects`);
+      portalProjectCache.set(c.eest_client_id, { at: Date.now(), data });
+    } catch (err) {
+      console.error('EEST projects for the client portal:', err.message);
+      return { linked: true, available: false };
+    }
+  }
+  let projects = data.projects || [];
+  let zones = null;
+  if (req.user.role === 'client_user') {
+    const allowed = new Set((await pool.query('SELECT zone_id FROM user_zone_access WHERE user_id=$1', [req.user.id])).rows.map(r => r.zone_id));
+    projects = projects.filter(p => p.camsZoneId == null || allowed.has(p.camsZoneId));
+    zones = req.user.zones || [];
+  }
+  const ids = new Set(projects.map(p => p.id));
+  return {
+    linked: true, available: true, projects,
+    attention: (data.attention || []).filter(a => ids.has(a.projectId)),
+    arrivals: (data.arrivals || []).filter(a => ids.has(a.projectId)),
+    visits: (data.visits || []).filter(v => !zones || zones.includes(v.site)),
+  };
+}
+// The linked client, once the project is one this user can see (else answered).
+async function portalProjectFor(req, res) {
+  const list = await portalProjects(req);
+  if (!list.linked) { res.status(404).json({ error: 'Project not found' }); return null; }
+  if (!list.available) { res.status(503).json({ error: 'Project updates are unavailable right now' }); return null; }
+  if (!list.projects.some(p => p.id === req.params.id)) { res.status(404).json({ error: 'Project not found' }); return null; }
+  return portalEestClient(req);
+}
+function portalEestError(res, err) {
+  if (err instanceof EestCallError) return res.status(err.permanent ? 400 : 503).json({ error: err.permanent ? err.message : 'Project updates are unavailable right now' });
+  res.status(500).json({ error: err.message });
+}
+
+app.get('/api/client-portal/projects', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.json({ linked: false });
+  try { res.json(await portalProjects(req, req.query.fresh === '1')); } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const c = await portalProjectFor(req, res);
+    if (!c) return;
+    const p = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}`);
+    res.json({ ...p, can_decide: req.user.role === 'client_admin' });
+  } catch (err) { portalEestError(res, err); }
+});
+
+// POST { decision: approve|decline, signerName, signature, note, title } —
+// client admins only. EEST records it as its own portal does, as
+// "<name> (via CAMS)".
+app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (req.user.role !== 'client_admin') return res.status(403).json({ error: 'Only client admins can approve or decline change orders' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const b = req.body || {};
+  if (b.decision !== 'approve' && b.decision !== 'decline') return res.status(400).json({ error: 'decision must be approve or decline' });
+  try {
+    const c = await portalProjectFor(req, res);
+    if (!c) return;
+    await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/change-orders/${encodeURIComponent(req.params.coId)}/decision`,
+      { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, user: { name: nameFromEmail(req.user.email), email: req.user.email } });
+    portalProjectCache.delete(c.eest_client_id);
+    await logActivity(req.user.client_id, req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
+    res.json({ success: true });
+  } catch (err) { portalEestError(res, err); }
+});
+
+// A shared project document: EEST's short-lived signed link.
+app.get('/api/client-portal/projects/:id/documents/:docId', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const c = await portalProjectFor(req, res);
+    if (!c) return;
+    const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/documents/${encodeURIComponent(req.params.docId)}`);
+    const url = d.url && String(d.url).startsWith('/') ? eestBase() + d.url : d.url;
+    res.json({ url, filename: d.filename });
+  } catch (err) { portalEestError(res, err); }
+});
+
+// The client dashboard's own CAMS figures: sites, warranties and MSAs
+// expiring in 90 days (grouped for Coming up) and the next service due.
+app.get('/api/client-portal/overview', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.json(null);
+  try {
+    const clientId = req.user.client_id;
+    const client = (await pool.query('SELECT name FROM clients WHERE id=$1', [clientId])).rows[0] || {};
+    const zones = filterByZoneAccess((await pool.query('SELECT name AS zone FROM zones WHERE client_id=$1', [clientId])).rows, req);
+    const { items } = await loadExpiryItems(jamaicaToday());
+    const expiring = filterByZoneAccess(items.filter(i => i.client_id === clientId && i.days_left >= 0 && i.days_left <= 90).map(i => ({ ...i, zone: i.site })), req);
+    const groups = new Map();
+    for (const i of expiring) {
+      const k = [i.type, i.label, i.site, i.expiry_date].join('|');
+      if (!groups.has(k)) groups.set(k, { type: i.type, label: i.label, site: i.site || '', date: i.expiry_date, count: 0 });
+      groups.get(k).count++;
+    }
+    const union = SERVICE_DUE_TABLES.map(t => `SELECT zone::text AS zone, next_service_due FROM ${t} WHERE client_id = $1 AND next_service_due IS NOT NULL`).join(' UNION ALL ');
+    const due = filterByZoneAccess((await pool.query(`SELECT zone, next_service_due FROM (${union}) s ORDER BY next_service_due`, [clientId])).rows, req)[0];
+    res.json({
+      client_name: client.name || '', sites: zones.length, first_name: nameFromEmail(req.user.email).split(' ')[0],
+      expiring: { warranties: expiring.filter(i => i.label !== 'MSA expires').length, msas: expiring.filter(i => i.label === 'MSA expires').length, groups: [...groups.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 20) },
+      next_service_due: due ? { date: exportDate(due.next_service_due), zone: due.zone || '' } : null,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // Where an asset came from in EEST, for its detail view (staff only: never
 // sent to client logins).
 app.get('/api/eest-source/:type/:id', authMiddleware, async (req, res) => {
