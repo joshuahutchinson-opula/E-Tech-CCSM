@@ -4155,6 +4155,62 @@ async function adminRecipients() {
   return normaliseEmails([ADMIN_EMAIL, ...(await adminReportExtras())]);
 }
 
+// EEST sections of the monthly client report (INT-6): projects, maintenance
+// visits and service times, from EEST's client summary for a linked client.
+// Never prices. If EEST can't be reached the report goes out without them and
+// the report's delivery log says why (summary.eest).
+function eestHours(h) {
+  if (h == null || !isFinite(h)) return '—';
+  return h < 48 ? `${(Math.round(h * 10) / 10)} hour${h === 1 ? '' : 's'}` : `${Math.round(h / 24 * 10) / 10} days`;
+}
+async function eestReportSections(clientId, range) {
+  const c = (await pool.query('SELECT eest_client_id FROM clients WHERE id=$1', [clientId])).rows[0];
+  if (!c || !c.eest_client_id) return { html: '', status: { included: false, note: 'Client is not linked to EEST, so no project or maintenance sections.' } };
+  if (!eestBase() || !eestKey()) return { html: '', status: { included: false, note: 'EEST link is not set up, so no project or maintenance sections.' } };
+  let s;
+  try {
+    s = await callEest('GET', `/client-summary?client=${encodeURIComponent(c.eest_client_id)}&month=${range.period}`);
+  } catch (err) {
+    await logActivity(clientId, 'CAMS', 'Updated', `Monthly report for ${range.period} built without EEST sections: ${err.message}`);
+    return { html: '', status: { included: false, note: `EEST couldn't be reached (${String(err.message).slice(0, 200)}), so the report went without its project, maintenance and service sections.` } };
+  }
+  const fmtDay = v => v ? new Date(v).toLocaleDateString('en-GB', { timeZone: 'America/Jamaica', day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+  const table = (head, rows) => `<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%;margin-top:12px;"><tr style="background:#f0f0f0;">${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.join('')}</table>`;
+  const p = s.projects || {}, m = s.maintenance || {}, sv = s.service || {};
+  const active = p.active || [], completed = p.completed || [];
+  let html = '<h3 style="color:#1a3a5c;">Projects</h3>';
+  if (!active.length && !completed.length) html += '<p>No active projects this period.</p>';
+  if (active.length) html += table(['Project', 'Stage', 'Devices installed', 'Waiting on you'], active.map(x =>
+    `<tr><td>${escapeHtml(x.name)}${x.site ? `<br><span style="color:#666;">${escapeHtml(x.site)}</span>` : ''}</td><td>${escapeHtml(x.stage || '')}</td><td>${x.installedPct == null ? '—' : `${x.installedPct}% (${x.installed} of ${x.devices})`}</td><td>${(x.waitingOnClient || []).length ? x.waitingOnClient.map(w => `Change order to approve: ${escapeHtml(w.title)} (sent ${fmtDay(w.sentAt)})`).join('<br>') : '—'}</td></tr>`));
+  if (completed.length) html += `<p style="margin-top:12px;"><strong>Completed this month:</strong> ${completed.map(x => `${escapeHtml(x.name)} (${fmtDay(x.completedAt)})`).join(', ')}</p>`;
+  const done = m.done || [], booked = m.booked || [];
+  if (done.length || booked.length || m.devicesServiced) {
+    html += '<h3 style="color:#1a3a5c;">Maintenance</h3>';
+    html += `<p><strong>${m.devicesServiced || 0}</strong> device${m.devicesServiced === 1 ? '' : 's'} serviced this month${done.length ? `, ${done.length} visit${done.length === 1 ? '' : 's'} completed` : ''}.</p>`;
+    if (done.length) html += table(['Visit', 'Completed', 'Devices serviced'], done.map(v => `<tr><td>${escapeHtml(v.title)}</td><td>${fmtDay(v.completedAt)}</td><td>${Number(v.devicesServiced) || 0}</td></tr>`));
+    if (booked.length) html += '<p style="margin-top:12px;"><strong>Booked for next month:</strong></p>' + table(['Visit', 'Due', 'Devices', 'Technician'], booked.map(v => `<tr><td>${escapeHtml(v.title)}</td><td>${fmtDay(v.dueDate)}</td><td>${Number(v.devices) || 0}</td><td>${escapeHtml(v.technician || 'To be assigned')}</td></tr>`));
+  }
+  // Service times from CAMS's own request times where it has them (EEST's receipt time otherwise).
+  const reqs = sv.requests || [];
+  if (reqs.length) {
+    const ids = reqs.map(r => Number(r.camsRequestId)).filter(Number.isInteger);
+    const created = Object.fromEntries((await pool.query('SELECT id, created_at FROM service_requests WHERE client_id=$1 AND id = ANY($2::int[])', [clientId, ids])).rows.map(r => [r.id, r.created_at]));
+    const respond = [], resolve = [];
+    for (const r of reqs) {
+      const from = new Date(created[r.camsRequestId] || r.receivedAt);
+      if (r.startedAt || r.completedAt) respond.push(Math.max(0, (new Date(r.startedAt || r.completedAt) - from) / 3600000));
+      if (r.completedAt) resolve.push(Math.max(0, (new Date(r.completedAt) - from) / 3600000));
+    }
+    const avg = xs => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+    const t = sv.targets;
+    html += '<h3 style="color:#1a3a5c;">Service performance</h3>' + table(['', 'Average', ...(t ? ['Your SLA target'] : [])], [
+      `<tr><td><strong>Time to respond</strong></td><td>${eestHours(avg(respond))}</td>${t ? `<td>${eestHours(t.respondHours)}</td>` : ''}</tr>`,
+      `<tr><td><strong>Time to resolve</strong></td><td>${eestHours(avg(resolve))}</td>${t ? `<td>${eestHours(t.resolveHours)}</td>` : ''}</tr>`,
+    ]) + `<p style="color:#666;font-size:12px;">Across ${reqs.length} service request${reqs.length === 1 ? '' : 's'} closed this month, from when each was raised.</p>`;
+  }
+  return { html, status: { included: true, note: 'Project, maintenance and service sections included from EEST.' } };
+}
+
 async function buildClientReport(clientId, range) {
   const { start, end } = range;
   const dateRangeStr = formatDateRange(start, end);
@@ -4205,6 +4261,8 @@ async function buildClientReport(clientId, range) {
     srTable = '<p>No service requests were created or updated during this period.</p>';
   }
 
+  const eest = await eestReportSections(clientId, range);
+
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:650px;margin:0 auto;">
       <h2 style="color:#1a3a5c;">CAMS Monthly Report</h2>
@@ -4230,6 +4288,7 @@ async function buildClientReport(clientId, range) {
       ${srTable}
       ${highPriorityOpen > 0 ? `<h3 style="color:#cc0000;">Priority Items In Progress</h3><p><strong>${highPriorityOpen} high priority SR${highPriorityOpen > 1 ? 's' : ''} remain${highPriorityOpen === 1 ? 's' : ''} open.</strong> Our team is actively working to resolve ${highPriorityOpen === 1 ? 'this request' : 'these requests'} as soon as possible.</p>` : ''}
       ${offlineAssets > 0 ? `<p><strong>${offlineAssets} assets are currently offline or defective.</strong> While not listed here, your account manager can provide a full breakdown on request.</p>` : ''}
+      ${eest.html}
       <p>If you have any questions or need to escalate an issue, please reply to this email or submit a new request through the CAMS portal.</p>
       <p>View full dashboard: <a href="${process.env.APP_URL || "https://e-tech-cams.up.railway.app"}">Open CAMS</a></p>
       <p style="color:#666;font-size:12px;">— E-Tech Systems Support</p>
@@ -4238,7 +4297,7 @@ async function buildClientReport(clientId, range) {
   return {
     subject: `[CAMS] Monthly Report — ${clientName} — ${dateRangeStr}`,
     html,
-    summary: { clientName, srsCreated, srsResolved, openSRs: openSRs.rows.length, highPriorityOpen, totalAssets, onlineAssets, offlineAssets, healthPct: Number(healthPct) }
+    summary: { clientName, srsCreated, srsResolved, openSRs: openSRs.rows.length, highPriorityOpen, totalAssets, onlineAssets, offlineAssets, healthPct: Number(healthPct), eest: eest.status }
   };
 }
 
