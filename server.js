@@ -196,7 +196,9 @@ pool.connect((err, client, release) => {
       .catch(e => console.error('❌ Could not set up camera login columns:', e.message));
     // EEST client and zone links, and the EEST outbox (also in migrations/014).
     runSchema(EEST_LINK_SCHEMA)
-      .then(() => { console.log('✅ EEST link columns ready'); return runEestOutbox(); })
+      .then(() => { console.log('✅ EEST link columns ready'); return runSchema(EEST_DEVICE_SCHEMA); })
+      // Commissioned devices from EEST (also in migrations/015).
+      .then(() => { console.log('✅ EEST device columns ready'); return runEestOutbox(); })
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
@@ -1652,8 +1654,8 @@ app.put('/api/integrations/eest/zones/:id', eestAuth, async (req, res) => {
 });
 
 // POST { client_id, name } — a zone EEST's "Send to CAMS" needs that isn't
-// linked to a site (typed in on the send). Like a zone added in CAMS, it's
-// then sent back to EEST as a site.
+// linked to a site (typed in on the send). It isn't sent back to EEST as a
+// site: these are usually install areas, not client sites.
 app.post('/api/integrations/eest/zones/create', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const clientId = Number(req.body.client_id);
@@ -1661,10 +1663,7 @@ app.post('/api/integrations/eest/zones/create', eestAuth, async (req, res) => {
   if (!Number.isInteger(clientId) || clientId <= 0 || !name) return res.status(400).json({ error: 'client_id and name required' });
   try {
     const result = await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING RETURNING *', [clientId, name]);
-    if (result.rows[0]) {
-      await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
-      queueEest('zone', result.rows[0].id);
-    }
+    if (result.rows[0]) await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
     res.json(result.rows[0] || { client_id: clientId, name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1805,6 +1804,150 @@ app.post('/api/eest-link/retry', authMiddleware, async (req, res) => {
     await logActivity(1, req.user.username, 'Updated', 'EEST link: retried ' + r.rowCount + ' waiting item' + (r.rowCount === 1 ? '' : 's'));
     runEestOutbox();
     res.json({ retried: r.rowCount });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- Commissioned devices (INT-2) ----
+// EEST sends a device when it passes commissioning (and again when its
+// details change, or on a manual "Send to CAMS"). Every asset table has
+// eest_device_id; a device already sent is updated in place, never added
+// twice. On an update a field changes only when EEST's value is non-empty and
+// differs from what EEST sent last time, so a value someone set in CAMS by
+// hand is kept until EEST has a newer one. eest_asset_sources keeps where it
+// came from (shown to staff only), the last values sent, and whether the
+// device was later removed in EEST (flagged for review, never deleted).
+const EEST_ASSET_COLUMNS = {
+  cameras: ['name', 'model', 'manufacturer', 'resolution', 'ip_address', 'mac_address', 'warranty', 'login_username', 'login_password', 'comments'],
+  doors: ['name', 'tech', 'reader', 'lock_type', 'ip_address', 'controller_type', 'door_swing', 'access_type', 'anti_passback', 'install_date', 'controller_warranty_expiry', 'comments'],
+  servers: ['name', 'make', 'model', 'serial', 'warranty_expiry', 'comments'],
+  switches: ['name', 'model', 'firmware', 'ip_address', 'mac_address', 'warranty_expiry', 'comments'],
+  software: ['name', 'vendor', 'version', 'warranty_expiry', 'comments'],
+};
+const EEST_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'install_date', 'controller_warranty_expiry']);
+const EEST_ASSET_LABEL = { cameras: 'Camera', doors: 'Door', servers: 'Server', switches: 'Switch', software: 'Software' };
+
+function eestValue(col, v) {
+  if (v === undefined || v === null) return '';
+  let s = String(v).trim().slice(0, 500);
+  if (!s) return '';
+  if (col === 'mac_address') s = formatMac(s);
+  if (EEST_DATE_COLUMNS.has(col)) s = parseExpiryDate(s) || '';
+  return s;
+}
+
+// What's kept of a value sent: login passwords only as a hash.
+const eestSentForm = (c, v) => (c === 'login_password' && v ? 'sha256:' + crypto.createHash('sha256').update(v).digest('hex') : v);
+
+async function upsertEestDevice(d, who) {
+  const type = d && d.type;
+  const cols = EEST_ASSET_COLUMNS[type];
+  const eestId = typeof d.eest_device_id === 'string' ? d.eest_device_id.trim() : '';
+  const clientId = Number(d.client_id);
+  if (!cols || !eestId || !Number.isInteger(clientId) || clientId <= 0) throw Object.assign(new Error('type, eest_device_id and client_id are required'), { status: 400 });
+  if (!(await pool.query('SELECT 1 FROM clients WHERE id=$1', [clientId])).rowCount) throw Object.assign(new Error('CAMS client not found'), { status: 404 });
+  const fields = d.fields || {};
+  const values = {};
+  for (const c of cols) values[c] = eestValue(c, fields[c]);
+  // Zone: a linked zone by id, else by name (created if new). Software has none.
+  let zone = '';
+  if (type !== 'software') {
+    const zoneId = Number(d.zone_id);
+    if (Number.isInteger(zoneId) && zoneId > 0) zone = ((await pool.query('SELECT name FROM zones WHERE id=$1 AND client_id=$2', [zoneId, clientId])).rows[0] || {}).name || '';
+    if (!zone) zone = typeof d.zone === 'string' ? d.zone.trim().slice(0, 100) : '';
+    if (zone) await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING', [clientId, zone]);
+    values.zone = zone;
+  }
+  values.client_id = String(clientId);
+  const src = d.source || {};
+  const installedOn = eestValue('install_date', src.installed_on) || null;
+  const existing = (await pool.query(`SELECT * FROM ${type} WHERE eest_device_id=$1`, [eestId])).rows[0];
+  let assetId, created = false, changed = [];
+  if (!existing) {
+    const insertCols = ['eest_device_id', 'status'], params = [eestId, 'Online'];
+    for (const [c, v] of Object.entries(values)) { if (v === '') continue; insertCols.push(c); params.push(c === 'client_id' ? clientId : v); }
+    let sql = `INSERT INTO ${type} (${insertCols.join(',')}) VALUES (${insertCols.map((_, i) => '$' + (i + 1)).join(',')}`;
+    if (type !== 'software') {
+      // Next Service Due = install date + 3 months (today + 3 months without one).
+      insertCols.push('next_service_due'); params.push(installedOn);
+      sql = `INSERT INTO ${type} (${insertCols.join(',')}) VALUES (${insertCols.slice(0, -1).map((_, i) => '$' + (i + 1)).join(',')}, COALESCE(($${params.length}::date + INTERVAL '3 months')::date, ${SERVICE_DUE_DEFAULT_SQL})`;
+    }
+    assetId = (await pool.query(sql + ') RETURNING id', params)).rows[0].id;
+    created = true;
+  } else {
+    assetId = existing.id;
+    const before = (await pool.query('SELECT last_sent FROM eest_asset_sources WHERE asset_table=$1 AND asset_id=$2', [type, String(assetId)])).rows[0];
+    const last = (before && before.last_sent) || {};
+    const sets = [], params = [];
+    for (const [c, v] of Object.entries(values)) {
+      if (v === '' || eestSentForm(c, v) === (last[c] || '')) continue;
+      const cur = existing[c] instanceof Date ? exportDate(existing[c]) : existing[c] == null ? '' : String(existing[c]);
+      if (cur === v) continue;
+      params.push(c === 'client_id' ? clientId : v); sets.push(`${c}=$${params.length}`); changed.push(c);
+    }
+    if (sets.length) {
+      params.push(assetId);
+      // Software rows have no updated_at.
+      await pool.query(`UPDATE ${type} SET ${sets.join(',')}${type === 'software' ? '' : ', updated_at=CURRENT_TIMESTAMP'} WHERE id=$${params.length}`, params);
+    }
+  }
+  const lastSent = Object.fromEntries(Object.entries(values).map(([c, v]) => [c, eestSentForm(c, v)]));
+  await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, installed_by, installed_on, project_id, project_name, project_url, serial, firmware, last_sent, removed_in_eest_at, updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,CURRENT_TIMESTAMP)
+    ON CONFLICT (asset_table, asset_id) DO UPDATE SET eest_device_id=EXCLUDED.eest_device_id, installed_by=EXCLUDED.installed_by, installed_on=EXCLUDED.installed_on,
+      project_id=EXCLUDED.project_id, project_name=EXCLUDED.project_name, project_url=EXCLUDED.project_url, serial=EXCLUDED.serial, firmware=EXCLUDED.firmware,
+      last_sent=EXCLUDED.last_sent, removed_in_eest_at=NULL, updated_at=CURRENT_TIMESTAMP`,
+    [type, String(assetId), eestId, String(src.installed_by || '').slice(0, 120) || null, installedOn, src.project_id ? String(src.project_id) : null,
+      String(src.project_name || '').slice(0, 200) || null, /^https?:\/\//.test(String(src.project_url || '')) ? String(src.project_url).slice(0, 500) : null,
+      eestValue('serial', src.serial) || null, eestValue('firmware', src.firmware) || null, JSON.stringify(lastSent)]);
+  const label = `${EEST_ASSET_LABEL[type]} ${values.name || (existing && existing.name) || ''}`.trim();
+  if (created) await logActivity(clientId, who, 'Created', `${label} added from EEST${src.project_name ? ' project ' + src.project_name : ''}`);
+  else if (changed.length) await logActivity(clientId, who, 'Updated', `${label} updated from EEST: ${changed.map(c => c === 'login_password' ? 'login password' : c.replace(/_/g, ' ')).join(', ')}`);
+  return { eest_device_id: eestId, type, id: assetId, created, changed };
+}
+
+// POST { devices: [{ eest_device_id, type, client_id, zone_id?, zone?, fields, source }] }
+// Returns one result per device, in order; one failing doesn't stop the rest.
+app.post('/api/integrations/eest/assets', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const devices = Array.isArray(req.body.devices) ? req.body.devices.slice(0, 500) : null;
+  if (!devices || !devices.length) return res.status(400).json({ error: 'devices must be a non-empty list' });
+  const results = [];
+  for (const d of devices) {
+    try { results.push(await upsertEestDevice(d, req.user.username)); }
+    catch (err) { results.push({ eest_device_id: d && d.eest_device_id, error: err.message, status: err.status || 500 }); }
+  }
+  res.json({ results });
+});
+
+// POST { eest_device_id, project_name? } — the device was deleted in EEST
+// after it was sent. The CAMS asset stays, flagged for staff to review.
+app.post('/api/integrations/eest/assets/removed', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const eestId = typeof req.body.eest_device_id === 'string' ? req.body.eest_device_id.trim() : '';
+  if (!eestId) return res.status(400).json({ error: 'eest_device_id is required' });
+  try {
+    let flagged = 0;
+    for (const t of Object.keys(EEST_ASSET_COLUMNS)) {
+      const a = (await pool.query(`SELECT id, name, client_id FROM ${t} WHERE eest_device_id=$1`, [eestId])).rows[0];
+      if (!a) continue;
+      await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, removed_in_eest_at) VALUES ($1,$2,$3,CURRENT_TIMESTAMP)
+        ON CONFLICT (asset_table, asset_id) DO UPDATE SET removed_in_eest_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`, [t, String(a.id), eestId]);
+      await logActivity(a.client_id, req.user.username, 'Updated', `${EEST_ASSET_LABEL[t]} ${a.name} was removed in EEST${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
+      flagged++;
+    }
+    res.json({ flagged });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Where an asset came from in EEST, for its detail view (staff only: never
+// sent to client logins).
+app.get('/api/eest-source/:type/:id', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin' && req.user.role !== 'technician') return res.status(403).json({ error: 'Staff only' });
+  if (!dbConnected) return res.json(null);
+  if (!EEST_ASSET_COLUMNS[req.params.type] && !EEST_ZONE_TABLES.includes(req.params.type)) return res.status(400).json({ error: 'Unknown asset type' });
+  try {
+    const r = (await pool.query('SELECT installed_by, installed_on, project_name, project_url, serial, firmware, removed_in_eest_at FROM eest_asset_sources WHERE asset_table=$1 AND asset_id=$2', [req.params.type, String(req.params.id)])).rows[0];
+    res.json(r ? { ...r, installed_on: exportDate(r.installed_on) || null } : null);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -3687,6 +3830,32 @@ const EEST_LINK_SCHEMA = [
     sent_at TIMESTAMP
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS eest_outbox_pending_key ON eest_outbox (kind, ref) WHERE status = 'pending'`,
+];
+
+// Same statements as migrations/015_eest_devices.sql. Every asset table gets
+// eest_device_id (the EEST install device it came from, unique), and
+// eest_asset_sources keeps where each came from and what EEST sent last.
+const EEST_DEVICE_SCHEMA = [
+  ...['cameras', 'doors', 'servers', 'switches', 'software', 'storage', 'intrusion', 'stations', 'monitors'].flatMap(t => [
+    `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS eest_device_id TEXT`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS ${t}_eest_device_id_key ON ${t} (eest_device_id) WHERE eest_device_id IS NOT NULL`,
+  ]),
+  `CREATE TABLE IF NOT EXISTS eest_asset_sources (
+    asset_table TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    eest_device_id TEXT,
+    installed_by TEXT,
+    installed_on DATE,
+    project_id TEXT,
+    project_name TEXT,
+    project_url TEXT,
+    serial TEXT,
+    firmware TEXT,
+    last_sent JSONB,
+    removed_in_eest_at TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (asset_table, asset_id)
+  )`,
 ];
 
 // Same statements as migrations/010_camera_login.sql. Camera login username
