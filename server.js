@@ -198,7 +198,8 @@ pool.connect((err, client, release) => {
     runSchema(EEST_LINK_SCHEMA)
       .then(() => { console.log('✅ EEST link columns ready'); return runSchema(EEST_DEVICE_SCHEMA); })
       // Commissioned devices from EEST (also in migrations/015).
-      .then(() => { console.log('✅ EEST device columns ready'); return runEestOutbox(); })
+      .then(() => { console.log('✅ EEST device columns ready'); return queueServiceDueIfNeeded(); })
+      .then(() => runEestOutbox())
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
@@ -1936,6 +1937,76 @@ app.post('/api/integrations/eest/assets/removed', eestAuth, async (req, res) => 
       flagged++;
     }
     res.json({ flagged });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- Service due → maintenance visits (INT-3) ----
+// Once a day CAMS sends EEST every asset due for service in the next 21 days
+// (and any overdue), grouped by client and zone. EEST books one maintenance
+// visit per site for clients on a maintenance SLA (an SLA lead for the rest).
+// As each device is ticked off there, EEST calls /assets/serviced, which sets
+// Next Service Due to today + 3 months, as "Serviced today" does.
+const SERVICE_DUE_WINDOW_DAYS = 21;
+
+async function serviceDuePayload() {
+  const until = jamaicaToday(new Date(Date.now() + SERVICE_DUE_WINDOW_DAYS * 86400000));
+  const rows = [];
+  for (const t of EEST_ZONE_TABLES) {
+    const r = await pool.query(`SELECT id, name, zone, client_id, next_service_due, eest_device_id FROM ${t} WHERE next_service_due IS NOT NULL AND next_service_due <= $1::date AND client_id IS NOT NULL`, [until]);
+    for (const a of r.rows) rows.push({ ...a, type: t });
+  }
+  const zones = (await pool.query('SELECT id, client_id, name FROM zones')).rows;
+  const names = Object.fromEntries((await pool.query('SELECT id, name FROM clients')).rows.map(c => [c.id, c.name]));
+  const byClient = new Map();
+  for (const a of rows) {
+    if (!byClient.has(a.client_id)) byClient.set(a.client_id, new Map());
+    const zmap = byClient.get(a.client_id), key = (a.zone || '').trim();
+    if (!zmap.has(key)) {
+      const z = zones.find(x => x.client_id === a.client_id && x.name === key);
+      zmap.set(key, { zone_id: z ? z.id : null, zone: key, assets: [] });
+    }
+    zmap.get(key).assets.push({ type: a.type, id: a.id, name: a.name || '', next_service_due: exportDate(a.next_service_due) || null, eest_device_id: a.eest_device_id || null });
+  }
+  return { window_days: SERVICE_DUE_WINDOW_DAYS, clients: [...byClient.entries()].map(([id, zmap]) => ({ cams_client_id: id, name: names[id] || '', zones: [...zmap.values()] })) };
+}
+
+EEST_SENDERS['service-due'] = async function () {
+  const body = await serviceDuePayload();
+  if (!body.clients.length) return;
+  const r = await callEest('POST', '/service-due', body);
+  await logActivity(1, 'CAMS', 'Updated', `Service due list sent to EEST: ${r.tasksCreated || 0} visit${r.tasksCreated === 1 ? '' : 's'} booked, ${r.devicesAdded || 0} device${r.devicesAdded === 1 ? '' : 's'} added, ${r.leads || 0} SLA lead${r.leads === 1 ? '' : 's'}`);
+};
+
+// Once per Jamaica day (checked hourly, so a missed run catches up).
+async function queueServiceDueIfNeeded() {
+  if (!dbConnected || !eestBase() || !eestKey()) return;
+  try {
+    const today = jamaicaToday();
+    if ((await pool.query(`SELECT 1 FROM eest_outbox WHERE kind = 'service-due' AND ref = $1 LIMIT 1`, [today])).rowCount) return;
+    queueEest('service-due', today);
+  } catch (err) { console.error('Could not queue the service due list for EEST:', err.message); }
+}
+setInterval(queueServiceDueIfNeeded, 60 * 60 * 1000);
+
+// POST { items: [{ type, id }], task_id, by } — devices ticked off on an EEST
+// maintenance visit: Next Service Due = today + 3 months.
+app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const items = Array.isArray(req.body.items) ? req.body.items.slice(0, 500) : [];
+  const taskId = String(req.body.task_id || '').slice(0, 60);
+  const by = String(req.body.by || '').replace(/[\r\n]/g, ' ').trim().slice(0, 80) || 'EEST';
+  if (!items.length) return res.status(400).json({ error: 'items is required' });
+  try {
+    let updated = 0, missing = 0;
+    for (const it of items) {
+      if (!EEST_ZONE_TABLES.includes(it && it.type) || !/^\d+$/.test(String(it.id))) { missing++; continue; }
+      const r = await pool.query(`UPDATE ${it.type} SET next_service_due = ($1::date + INTERVAL '3 months')::date, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING name, client_id`, [jamaicaToday(), it.id]);
+      if (!r.rowCount) { missing++; continue; }
+      updated++;
+      await logActivity(r.rows[0].client_id, req.user.username, 'Updated', `${r.rows[0].name}: Serviced (EEST task ${taskId}) by ${by}`);
+    }
+    if (!updated && missing) return res.status(404).json({ error: 'Asset not found', updated, missing });
+    res.json({ updated, missing });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

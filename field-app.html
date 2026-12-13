@@ -2045,7 +2045,7 @@ function instQueuedCounts() {
 // A lone project has no job-list level.
 function instTop() { var ps = instProjects(); return ps.length === 1 ? ps[0].id : null; }
 function instProjectSub(p) {
-  return [p.client, p.stage === 'commissioning' ? 'Commissioning' : 'Installation', p.dueDate ? 'Due ' + fmtDate(p.dueDate) : ''].filter(Boolean).join(' · ');
+  return [p.client, p.stage === 'commissioning' ? 'Commissioning' : p.stage === 'maintenance' ? 'Maintenance visit' : 'Installation', p.dueDate ? 'Due ' + fmtDate(p.dueDate) : ''].filter(Boolean).join(' · ');
 }
 function progressBar(done, total) {
   return '<span class="progress" aria-hidden="true"><span style="width:' + (total ? Math.round(done / total * 100) : 0) + '%"></span></span>';
@@ -2092,7 +2092,7 @@ function renderInstallation() {
   var ps = instProjects(), openId = instProjectId || instTop();
   var html;
   if (!INSTALL_JOBS) html = instProblemHtml();
-  else if (!ps.length) html = emptyState('ti-clipboard-check', 'No installation jobs right now', 'Projects in Installation or Commissioning that you\'re on in EEST show up here.', 'Refresh', 'refresh');
+  else if (!ps.length) html = emptyState('ti-clipboard-check', 'No installation jobs right now', 'Projects in Installation or Commissioning that you\'re on in EEST, and maintenance visits assigned to you, show up here.', 'Refresh', 'refresh');
   else if (openId) html = instProjectHtml(instFindProject(openId), !instProjectId);
   else html = instListHtml(ps);
   // Jobs on screen are from an earlier load; say why they may be out of date.
@@ -2923,7 +2923,7 @@ function fieldTourSteps() {
     { target: ['#install-card'], title: 'Install the app', text: 'Tap Install to add CAMS Field to your home screen, so it opens full screen like any other app. On an iPhone, open this page in Safari, tap Share, then Add to Home Screen. Install app is also under Profile. If it\'s already on your home screen, you\'re set.' },
     { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment: pick a client, then a site (zone), then a device. Search by name, site, IP or MAC, or show offline devices only. Tap a device to see its details and add a comment.' },
     { target: [tab('tickets')], title: 'Tickets', text: 'Your service requests. Switch between Mine and All and filter by status. Open one to see its history, add a note, change its status or resolve it. The badge counts your open tickets.' },
-    { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from EEST: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours.' },
+    { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from EEST: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours. Maintenance visits booked in EEST show here too: mark a device Complete when it\'s serviced and its Next Service Due moves three months ahead.' },
     { target: ['#refresh-btn'], title: 'Working offline', text: 'With no signal, the app shows what\'s saved on this phone. Notes, status changes, comments and installation updates are queued, a badge up here shows how many are waiting, and they sync by themselves when you\'re back online (tap the badge to sync now). Pull down or tap refresh to update.' },
     { target: [tab('profile')], title: 'Need help?', text: 'Profile has your theme, Sync now and Log out, and Help, which replays this tour. If something in CAMS Field isn\'t working, email support@e-techsystemsja.com.', last: true }
   ];
