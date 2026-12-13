@@ -198,7 +198,7 @@ pool.connect((err, client, release) => {
     runSchema(EEST_LINK_SCHEMA)
       .then(() => { console.log('✅ EEST link columns ready'); return runSchema(EEST_DEVICE_SCHEMA); })
       // Commissioned devices from EEST (also in migrations/015).
-      .then(() => { console.log('✅ EEST device columns ready'); return queueServiceDueIfNeeded(); })
+      .then(() => { console.log('✅ EEST device columns ready'); return Promise.all([queueServiceDueIfNeeded(), queueRenewalsIfNeeded()]); })
       .then(() => runEestOutbox())
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
@@ -1987,6 +1987,43 @@ async function queueServiceDueIfNeeded() {
   } catch (err) { console.error('Could not queue the service due list for EEST:', err.message); }
 }
 setInterval(queueServiceDueIfNeeded, 60 * 60 * 1000);
+
+// ---- Expiring warranties and MSAs → renewal leads (INT-4) ----
+// Once a day CAMS sends EEST every warranty (door controller, reader and lock
+// separately) and software MSA expiring in the next 90 days, grouped by
+// client. EEST keeps one renewal lead per client per quarter. The expiry
+// reminder emails are unchanged.
+const RENEWAL_WINDOW_DAYS = 90;
+
+async function renewalsPayload() {
+  const today = jamaicaToday();
+  const { items } = await loadExpiryItems(today);
+  const byClient = new Map();
+  for (const i of items) {
+    if (!i.client_id || i.days_left < 0 || i.days_left > RENEWAL_WINDOW_DAYS) continue;
+    if (!byClient.has(i.client_id)) byClient.set(i.client_id, { cams_client_id: i.client_id, name: i.client_name, items: [] });
+    byClient.get(i.client_id).items.push({ key: `${i.asset_table}:${i.asset_id}:${i.kind}`, name: i.name, type: i.type, label: i.label, site: i.site || '', expiry_date: i.expiry_date });
+  }
+  return { window_days: RENEWAL_WINDOW_DAYS, clients: [...byClient.values()] };
+}
+
+EEST_SENDERS['renewals'] = async function () {
+  const body = await renewalsPayload();
+  if (!body.clients.length) return;
+  const r = await callEest('POST', '/renewals', body);
+  if (r.leadsCreated || r.itemsAdded) await logActivity(1, 'CAMS', 'Updated', `Expiring warranties and MSAs sent to EEST: ${r.leadsCreated || 0} renewal lead${r.leadsCreated === 1 ? '' : 's'} created, ${r.itemsAdded || 0} item${r.itemsAdded === 1 ? '' : 's'} added`);
+};
+
+// Once per Jamaica day, like the service due list.
+async function queueRenewalsIfNeeded() {
+  if (!dbConnected || !eestBase() || !eestKey()) return;
+  try {
+    const today = jamaicaToday();
+    if ((await pool.query(`SELECT 1 FROM eest_outbox WHERE kind = 'renewals' AND ref = $1 LIMIT 1`, [today])).rowCount) return;
+    queueEest('renewals', today);
+  } catch (err) { console.error('Could not queue the renewals list for EEST:', err.message); }
+}
+setInterval(queueRenewalsIfNeeded, 60 * 60 * 1000);
 
 // POST { items: [{ type, id }], task_id, by } — devices ticked off on an EEST
 // maintenance visit: Next Service Due = today + 3 months.
