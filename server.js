@@ -211,6 +211,10 @@ pool.connect((err, client, release) => {
     runSchema(CLIENT_ATTENTION_SCHEMA)
       .then(() => console.log('✅ Client attention table ready'))
       .catch(e => console.error('❌ Could not create the client attention table:', e.message));
+    // Demo service requests and the client's demo switch (also in migrations/019).
+    runSchema(DEMO_SCHEMA)
+      .then(() => console.log('✅ Demo data columns ready'))
+      .catch(e => console.error('❌ Could not add the demo data columns:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -401,9 +405,20 @@ function assignmentChange(oldValue, newList, by) {
   else if (removed.length) msg = `Removed ${removed.join(', ')} by ${by}`;
   return { added, removed, msg };
 }
+// Demo service requests (FEAT-007) never send anything: no emails, no EEST
+// sync, no activity log entries. Every send helper below checks this.
+function isDemoSr(sr) { return !!(sr && sr.is_demo); }
+// Client logins see their client's demo SRs only while its demo switch is on.
+function srDemoVisible(alias = 'service_requests') {
+  return `(NOT ${alias}.is_demo OR EXISTS (SELECT 1 FROM clients dc WHERE dc.id = ${alias}.client_id AND dc.portal_demo))`;
+}
+async function portalDemoOn(clientId) {
+  return !!(await pool.query('SELECT 1 FROM clients WHERE id=$1 AND portal_demo', [clientId])).rowCount;
+}
+
 // "[CAMS] Assigned" email to each newly added tech only.
 async function emailNewAssignees(sr, added, priority, token) {
-  if (!token || !sr) return;
+  if (!token || !sr || isDemoSr(sr)) return;
   for (const tech of added) {
     const techEmailBody = `<h2>You've been assigned a Service Request</h2><p><strong>SR ID:</strong> ${sr.sr_id}</p><p><strong>Subject:</strong> ${sr.subject}</p><p><strong>Client:</strong> ${sr.client}</p><p><strong>Site:</strong> ${sr.site}</p><p><strong>Priority:</strong> ${priority || sr.priority}</p><hr><p>View in CAMS: <a href="${process.env.APP_URL || "https://e-tech-cams.up.railway.app"}">Open Dashboard</a></p>`;
     await sendEmailNotification(TECH_EMAILS[tech], `[CAMS] Assigned: ${sr.sr_id} — ${sr.subject}`, techEmailBody, `Bearer ${token}`);
@@ -420,13 +435,13 @@ function srClientEmailHtml(heading, rows, closing) {
     `<hr><p>View in CAMS: <a href="${appUrl}">Open CAMS</a></p>`;
 }
 function notifyRequestReceived(sr, token) {
-  if (!sr || !sr.client_id) return Promise.resolve(0);
+  if (!sr || !sr.client_id || isDemoSr(sr)) return Promise.resolve(0);
   return notifyClientUsers(sr.client_id, `[CAMS] Request received: ${sr.sr_id} — ${sr.subject}`,
     srClientEmailHtml(`Request received: ${sr.sr_id}`, [['SR ID', sr.sr_id], ['Subject', sr.subject], ['Site', sr.site], ['Priority', sr.priority]],
       'E-Tech has been notified and will assign a technician.'), token);
 }
 function notifyTechnicianAssigned(sr, tech, priority, token) {
-  if (!sr || !sr.client_id || !isRealTech(tech)) return Promise.resolve(0);
+  if (!sr || !sr.client_id || !isRealTech(tech) || isDemoSr(sr)) return Promise.resolve(0);
   return notifyClientUsers(sr.client_id, `[CAMS] Technician assigned: ${sr.sr_id} — ${sr.subject}`,
     srClientEmailHtml(`Technician assigned: ${sr.sr_id}`, [['SR ID', sr.sr_id], ['Subject', sr.subject], ['Site', sr.site], ['Priority', priority || sr.priority], [tech.includes(',') ? 'Technicians' : 'Technician', tech]],
       `${tech} from E-Tech ${tech.includes(',') ? 'have' : 'has'} been assigned to your request.`), token);
@@ -716,14 +731,14 @@ app.get('/api/dashboard/stats', authMiddleware, async (req, res) => {
       doors = await pool.query('SELECT status, zone FROM doors');
       servers = await pool.query('SELECT status, zone FROM servers');
       switches = await pool.query('SELECT status, zone FROM switches');
-      srs = await pool.query("SELECT status FROM service_requests WHERE status != 'Resolved'");
+      srs = await pool.query("SELECT status FROM service_requests WHERE status != 'Resolved' AND NOT is_demo");
     } else {
       const clientId = req.user.client_id;
       cameras = await pool.query('SELECT status, zone FROM cameras WHERE client_id = $1', [clientId]);
       doors = await pool.query('SELECT status, zone FROM doors WHERE client_id = $1', [clientId]);
       servers = await pool.query('SELECT status, zone FROM servers WHERE client_id = $1', [clientId]);
       switches = await pool.query('SELECT status, zone FROM switches WHERE client_id = $1', [clientId]);
-      srs = await pool.query("SELECT status FROM service_requests WHERE client_id = $1 AND status != 'Resolved'", [clientId]);
+      srs = await pool.query(`SELECT status FROM service_requests WHERE client_id = $1 AND status != 'Resolved' AND ${isEtechStaff(req) ? 'NOT is_demo' : srDemoVisible()}`, [clientId]);
     }
 
     // A client_user counts only devices in their zones, like the device lists.
@@ -1336,7 +1351,7 @@ const EXPORT_TYPES = {
   software: { table: 'software', order: 'name', zoned: false, columns: ['name','vendor','version','license_type','status','msa_start','msa_expires','comments'],
     // Shown as MSA Start / MSA Expires; the columns are still expiry_date / warranty_expiry.
     source: { msa_start: 'expiry_date', msa_expires: 'warranty_expiry' } },
-  servicerequests: { table: 'service_requests', order: 'created_at DESC', zoned: false, file: 'service-requests', columns: ['sr_id','client','site','subject','category','priority','assigned_to','status','notes','received'] },
+  servicerequests: { table: 'service_requests', order: 'created_at DESC', zoned: false, file: 'service-requests', where: 'NOT is_demo', columns: ['sr_id','client','site','subject','category','priority','assigned_to','status','notes','received'] },
 };
 const EXPORT_LINK_TTL_MS = 60 * 1000;
 const exportLinks = new Map(); // token -> { type, template, filename, csv, expires }
@@ -1378,8 +1393,9 @@ async function buildExport(req, type, template) {
   if (template) return { filename: file + '-template.csv', csv: csvFile([def.columns]), rows: 0 };
   let clientId = req.user.role === 'admin' ? null : req.user.client_id;
   if (!clientId && !isClientAccount(req) && /^\d+$/.test(String(req.query.client_id || ''))) clientId = Number(req.query.client_id);
+  const conds = [clientId && 'client_id=$1', def.where].filter(Boolean);
   const result = await pool.query(
-    `SELECT * FROM ${def.table}${clientId ? ' WHERE client_id=$1' : ''} ORDER BY ${def.order}`,
+    `SELECT * FROM ${def.table}${conds.length ? ' WHERE ' + conds.join(' AND ') : ''} ORDER BY ${def.order}`,
     clientId ? [clientId] : []
   );
   const rows = def.zoned ? filterByZoneAccess(result.rows, req) : result.rows;
@@ -1772,7 +1788,7 @@ const EEST_SENDERS = {
   },
   async sr(ref) {
     const sr = (await pool.query('SELECT * FROM service_requests WHERE id=$1', [ref])).rows[0];
-    if (!sr) return;
+    if (!sr || isDemoSr(sr)) return;
     await callEest('POST', '/service-requests', {
       id: sr.id, sr_id: sr.sr_id, client_id: sr.client_id, client: sr.client, site: sr.site, category: sr.category,
       subject: sr.subject, body: sr.body, priority: sr.priority, status: sr.status, created_by: sr.created_by,
@@ -1797,8 +1813,8 @@ const EEST_SENDERS = {
   },
   // One SR chat message (FEAT-005), shown on the SR's EEST support task as a comment.
   async 'sr-message'(ref) {
-    const m = (await pool.query('SELECT * FROM sr_messages WHERE id=$1', [ref])).rows[0];
-    if (!m) return;
+    const m = (await pool.query('SELECT m.*, s.is_demo FROM sr_messages m JOIN service_requests s ON s.id = m.sr_id WHERE m.id=$1', [ref])).rows[0];
+    if (!m || isDemoSr(m)) return;
     await callEest('POST', '/service-requests/messages', {
       message_id: m.id, request_id: m.sr_id, side: m.author_side, author: m.author_name, body: m.body, created_at: m.created_at
     });
@@ -2131,19 +2147,26 @@ function nameFromEmail(email) {
   return local ? local.replace(/\b\w/g, ch => ch.toUpperCase()) : String(email || '');
 }
 async function portalEestClient(req) {
-  const c = (await pool.query('SELECT id, name, eest_client_id FROM clients WHERE id=$1', [req.user.client_id])).rows[0];
+  const c = (await pool.query('SELECT id, name, eest_client_id, portal_demo FROM clients WHERE id=$1', [req.user.client_id])).rows[0];
   return c && c.eest_client_id && eestBase() && eestKey() ? c : null;
+}
+// While the client's demo switch is on, EEST includes its demo projects.
+const portalDemoQuery = c => (c.portal_demo ? '?demo=1' : '');
+const portalCacheKey = c => c.eest_client_id + (c.portal_demo ? '|demo' : '');
+function clearPortalCache(eestClientId) {
+  portalProjectCache.delete(eestClientId);
+  portalProjectCache.delete(eestClientId + '|demo');
 }
 async function portalProjects(req, fresh) {
   const c = await portalEestClient(req);
   if (!c) return { linked: false };
-  const hit = portalProjectCache.get(c.eest_client_id);
+  const hit = portalProjectCache.get(portalCacheKey(c));
   let data;
   if (!fresh && hit && Date.now() - hit.at < PORTAL_CACHE_MS) data = hit.data;
   else {
     try {
-      data = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects`);
-      portalProjectCache.set(c.eest_client_id, { at: Date.now(), data });
+      data = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects${portalDemoQuery(c)}`);
+      portalProjectCache.set(portalCacheKey(c), { at: Date.now(), data });
     } catch (err) {
       console.error('EEST projects for the client portal:', err.message);
       return { linked: true, available: false };
@@ -2199,7 +2222,7 @@ app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
   try {
     const c = await portalProjectFor(req, res);
     if (!c) return;
-    const p = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}`);
+    const p = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}${portalDemoQuery(c)}`);
     res.json({ ...p, can_decide: req.user.role === 'client_admin' });
   } catch (err) { portalEestError(res, err); }
 });
@@ -2216,10 +2239,12 @@ app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMid
   try {
     const c = await portalProjectFor(req, res);
     if (!c) return;
-    await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/change-orders/${encodeURIComponent(req.params.coId)}/decision`,
+    const demoProject = c.portal_demo && ((await portalProjects(req)).projects || []).some(p => p.id === req.params.id && p.isDemo);
+    await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/change-orders/${encodeURIComponent(req.params.coId)}/decision${portalDemoQuery(c)}`,
       { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, user: { name: nameFromEmail(req.user.email), email: req.user.email } });
-    portalProjectCache.delete(c.eest_client_id);
-    await logActivity(req.user.client_id, req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
+    clearPortalCache(c.eest_client_id);
+    // Nothing is logged for a demo project.
+    if (!demoProject) await logActivity(req.user.client_id, req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
     res.json({ success: true });
   } catch (err) { portalEestError(res, err); }
 });
@@ -2231,7 +2256,7 @@ app.get('/api/client-portal/projects/:id/documents/:docId', authMiddleware, asyn
   try {
     const c = await portalProjectFor(req, res);
     if (!c) return;
-    const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/documents/${encodeURIComponent(req.params.docId)}`);
+    const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/documents/${encodeURIComponent(req.params.docId)}${portalDemoQuery(c)}`);
     const url = d.url && String(d.url).startsWith('/') ? eestBase() + d.url : d.url;
     res.json({ url, filename: d.filename });
   } catch (err) { portalEestError(res, err); }
@@ -2565,7 +2590,8 @@ app.get('/api/service-requests', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json([]);
   try {
     const clientId = req.user.role === 'admin' ? null : req.user.client_id;
-    const query = clientId ? 'SELECT * FROM service_requests WHERE client_id=$1 ORDER BY created_at DESC' : 'SELECT * FROM service_requests ORDER BY created_at DESC';
+    // Staff always get demo SRs (is_demo tags them); client logins only while the demo switch is on.
+    const query = clientId ? `SELECT * FROM service_requests WHERE client_id=$1${isEtechStaff(req) ? '' : ' AND ' + srDemoVisible()} ORDER BY created_at DESC` : 'SELECT * FROM service_requests ORDER BY created_at DESC';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
     for (const sr of result.rows) {
@@ -2628,7 +2654,7 @@ app.get('/api/service-requests/search', authMiddleware, async (req, res) => {
   const isStaff = req.user.role === 'admin' || req.user.role === 'technician';
   if (!isStaff) {
     const p = add(req.user.client_id);
-    where.push(`client_id = ${p}`, `LOWER(COALESCE(client, '')) = (SELECT LOWER(name) FROM clients WHERE id = ${p})`);
+    where.push(`client_id = ${p}`, `LOWER(COALESCE(client, '')) = (SELECT LOWER(name) FROM clients WHERE id = ${p})`, srDemoVisible());
   } else if (val('client_id')) {
     const clientId = Number(val('client_id'));
     if (!/^\d+$/.test(val('client_id')) || clientId < 1 || clientId > 2147483647) return bad('client_id must be a positive integer');
@@ -2684,14 +2710,16 @@ app.get('/api/service-requests/search', authMiddleware, async (req, res) => {
   if (!Number.isSafeInteger(offset)) return bad('page is too large');
 
   const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
-  const resolvedInRange = ["status = 'Resolved'", ...inRange('resolved_at')].join(' AND ');
+  // Demo SRs are listed for staff but never counted in their figures.
+  const real = isStaff ? ' AND NOT is_demo' : '';
+  const resolvedInRange = ["status = 'Resolved'", ...inRange('resolved_at')].join(' AND ') + real;
   try {
     const summaryResult = await pool.query(
       `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE ${SR_OPEN})::int AS open,
-              COUNT(*) FILTER (WHERE ${SR_OPEN} AND priority = 'High')::int AS high_open,
+              COUNT(*) FILTER (WHERE ${SR_OPEN}${real})::int AS open,
+              COUNT(*) FILTER (WHERE ${SR_OPEN} AND priority = 'High'${real})::int AS high_open,
               COUNT(*) FILTER (WHERE ${resolvedInRange})::int AS resolved_in_range,
-              AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 86400) FILTER (WHERE status = 'Resolved' AND created_at IS NOT NULL AND resolved_at IS NOT NULL) AS avg_resolve_days
+              AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 86400) FILTER (WHERE status = 'Resolved' AND created_at IS NOT NULL AND resolved_at IS NOT NULL${real}) AS avg_resolve_days
        FROM service_requests ${whereSql}`,
       params
     );
@@ -2738,7 +2766,7 @@ app.get('/api/service-requests/search', authMiddleware, async (req, res) => {
 // it never blocks or fails the CAMS request. Off unless EEST_URL (or
 // EEST_API_URL) and EEST_INTEGRATION_KEY (or CAMS_INTEGRATION_KEY) are set.
 function notifyEest(sr) {
-  if (!sr || !sr.id) return;
+  if (!sr || !sr.id || isDemoSr(sr)) return;
   queueEest('sr', sr.id);
 }
 
@@ -2825,7 +2853,7 @@ app.put('/api/service-requests/:id', authMiddleware, async (req, res) => {
     const current = await pool.query('SELECT * FROM service_requests WHERE id=$1', [id]);
     const oldSr = current.rows[0];
     // A client account may only touch its own client's SRs.
-    if (isClientAccount(req) && oldSr && oldSr.client_id !== req.user.client_id) return res.status(404).json({ error: 'Service request not found' });
+    if (isClientAccount(req) && oldSr && (oldSr.client_id !== req.user.client_id || (isDemoSr(oldSr) && !(await portalDemoOn(oldSr.client_id))))) return res.status(404).json({ error: 'Service request not found' });
     const oldAssigned = oldSr?.assigned_to;
     const oldStatus = oldSr?.status;
     // append_note (field app) adds one stamped line to the existing notes
@@ -2880,9 +2908,9 @@ app.put('/api/service-requests/:id', authMiddleware, async (req, res) => {
       }
     }
     const logClientId = clientId || 1;
-    await logActivity(logClientId, req.user.username, 'Updated', 'SR ' + id + (status ? ' updated to ' + status : noteAdded ? ' note added' : ' updated'));
+    if (!isDemoSr(oldSr)) await logActivity(logClientId, req.user.username, 'Updated', 'SR ' + id + (status ? ' updated to ' + status : noteAdded ? ' note added' : ' updated'));
     
-    if (status === 'Resolved' && oldStatus !== 'Resolved') {
+    if (status === 'Resolved' && oldStatus !== 'Resolved' && !isDemoSr(oldSr)) {
       const updated = await pool.query('SELECT * FROM service_requests WHERE id=$1', [id]);
       const sr = updated.rows[0];
       const history = await pool.query('SELECT * FROM sr_history WHERE sr_id=$1 ORDER BY created_at', [id]);
@@ -2934,7 +2962,7 @@ app.post('/api/service-requests/:id/transfer', authMiddleware, async (req, res) 
     const change = assignmentChange(oldAssigned, assignees.list, req.user.username);
     if (change.msg) {
       await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [id, new Date().toLocaleTimeString(), change.msg]);
-      await logActivity(1, req.user.username, 'Assigned', 'SR ' + id + ' assigned to ' + assigned_to);
+      if (!isDemoSr(current.rows[0])) await logActivity(1, req.user.username, 'Assigned', 'SR ' + id + ' assigned to ' + assigned_to);
     }
     if (change.added.length) {
       const msToken = await getValidGraphToken();
@@ -2973,7 +3001,7 @@ async function srForMessages(req, id) {
   if (!/^\d{1,9}$/.test(String(id))) return null;
   const sr = (await pool.query('SELECT * FROM service_requests WHERE id=$1', [id])).rows[0];
   if (!sr) return null;
-  if (isClientAccount(req)) return clientCanSeeSr(req, sr) ? sr : null;
+  if (isClientAccount(req)) return clientCanSeeSr(req, sr) && (!isDemoSr(sr) || await portalDemoOn(sr.client_id)) ? sr : null;
   return isEtechStaff(req) ? sr : null;
 }
 const srMessageOut = m => ({ id: m.id, sr_id: m.sr_id, author_name: m.author_name, author_side: m.author_side, body: m.body, asks_client: m.asks_client, created_at: m.created_at });
@@ -2988,6 +3016,7 @@ async function markSrRead(srId, reader) {
 // Client message: support@ and the SR's assigned technicians. One email each,
 // through the shared mailbox.
 async function emailSrMessage(sr, msg) {
+  if (isDemoSr(sr)) return;
   const token = await getValidGraphToken();
   if (!token) return console.error('Cannot send SR message email — no Graph token available for the shared mailbox');
   const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
@@ -3020,18 +3049,19 @@ app.get('/api/service-requests/message-summary', authMiddleware, async (req, res
     const reader = srReaderKey(req);
     const clientId = isClientAccount(req) ? req.user.client_id : null;
     const rows = (await pool.query(`
-      SELECT s.id, s.sr_id AS sr_code, s.site, s.created_by, s.client_id, s.status,
+      SELECT s.id, s.sr_id AS sr_code, s.site, s.created_by, s.client_id, s.status, s.is_demo,
         COUNT(*) FILTER (WHERE m.id > COALESCE(r.last_read_id, 0) AND COALESCE(m.author_user_id, '') <> $1)::int AS unread,
         COUNT(*)::int AS total,
         (SELECT row_to_json(q) FROM (SELECT body, author_name, created_at FROM sr_messages WHERE sr_id = s.id AND author_side = 'etech' ORDER BY id DESC LIMIT 1) q) AS last_etech
       FROM sr_messages m
       JOIN service_requests s ON s.id = m.sr_id
       LEFT JOIN sr_message_reads r ON r.sr_id = m.sr_id AND r.user_id = $1
-      WHERE ($2::int IS NULL OR s.client_id = $2)
-      GROUP BY s.id, s.sr_id, s.site, s.created_by, s.client_id, s.status`, [reader, clientId])).rows;
+      WHERE ($2::int IS NULL OR (s.client_id = $2 AND ${srDemoVisible('s')}))
+      GROUP BY s.id, s.sr_id, s.site, s.created_by, s.client_id, s.status, s.is_demo`, [reader, clientId])).rows;
     const visible = isClientAccount(req) ? rows.filter(r => clientCanSeeSr(req, r)) : rows;
     res.json(visible.map(r => ({
-      id: r.id, sr_id: r.sr_code, unread: r.unread, total: r.total,
+      // Demo threads never add to a staff member's unread count.
+      id: r.id, sr_id: r.sr_code, unread: r.is_demo && !clientId ? 0 : r.unread, total: r.total,
       question: r.status === SR_WAITING && r.last_etech ? r.last_etech : null,
     })));
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -3074,8 +3104,10 @@ app.post('/api/service-requests/:id/messages', authMiddleware, async (req, res) 
       await pool.query('UPDATE service_requests SET status=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2', [status, sr.id]);
       await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [sr.id, new Date().toLocaleTimeString(), `Status: ${sr.status || '—'} → ${status} by ${name}`]);
     }
-    await logActivity(sr.client_id || 1, name, 'Message', `SR ${sr.sr_id}: message from ${fromClient ? 'the client' : 'E-Tech'}` + (status !== sr.status ? ` (now ${status})` : ''));
-    queueEest('sr-message', msg.id);
+    if (!isDemoSr(sr)) {
+      await logActivity(sr.client_id || 1, name, 'Message', `SR ${sr.sr_id}: message from ${fromClient ? 'the client' : 'E-Tech'}` + (status !== sr.status ? ` (now ${status})` : ''));
+      queueEest('sr-message', msg.id);
+    }
     if (status !== sr.status) notifyEest({ ...sr, status });
     res.json({ message: srMessageOut(msg), status });
     emailSrMessage({ ...sr, status }, msg).catch(err => console.error('SR message email failed:', err.message));
@@ -3126,7 +3158,7 @@ app.get('/api/ticker', authMiddleware, async (req, res) => {
   // Same SR scope as the SR list: their client_id, and the SR's client name
   // must be theirs too. New SRs are now stored with the correct client_id;
   // the name check protects older staff-created SRs filed with client_id=1.
-  const srScope = `client_id = $1 AND LOWER(COALESCE(client, '')) = (SELECT LOWER(name) FROM clients WHERE id = $1)`;
+  const srScope = `client_id = $1 AND LOWER(COALESCE(client, '')) = (SELECT LOWER(name) FROM clients WHERE id = $1) AND ${srDemoVisible()}`;
   const open = `COALESCE(status, '') NOT IN ('Resolved', 'Retracted')`;
   const high = `priority ILIKE '%high%'`;
   try {
@@ -3225,7 +3257,8 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
   try {
     const result = await pool.query(`SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,maintenance_sla,
       to_char(sla_start,'YYYY-MM-DD') AS sla_start, to_char(sla_end,'YYYY-MM-DD') AS sla_end, sla_interval_months,
-      ${slaMonthsSql('clients.id')} AS service_interval_months FROM clients`);
+      ${slaMonthsSql('clients.id')} AS service_interval_months, portal_demo,
+      (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs FROM clients`);
     res.json(result.rows);
   } catch (err) { res.json([]); }
 });
@@ -3405,6 +3438,138 @@ app.delete('/api/clients/:name', authMiddleware, async (req, res) => {
     if (result.rowCount === 0) return res.status(404).json({ error: 'Client not found' });
     await logActivity(1, req.user.username, 'Deleted', 'Client ' + name + ' deleted');
     res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- Demo data (FEAT-007) ----
+// About eight demo service requests across the client's real zones and
+// statuses, numbered DEMO-, with a short thread on two. Nothing is ever sent
+// for them (see isDemoSr) and they never count in staff figures, reports or
+// exports. Staff always see them, tagged Demo; the client's portal shows
+// them, and its EEST demo projects, only while portal_demo is on. Staff admins only.
+const DEMO_SR_SEED = [
+  { status: 'Open', priority: 'High', category: 'Camera', assigned: 'Unassigned', days: 0.2,
+    subject: 'Camera offline at the main entrance', body: 'The camera covering the main entrance has shown no picture since this morning.' },
+  { status: 'Open', priority: 'Low', category: 'Access Control', assigned: 'Roger', days: 1,
+    subject: 'Card reader slow to respond at the staff door', body: 'Staff have to tap their cards two or three times before the door opens.' },
+  { status: 'In Progress', priority: 'Medium', category: 'Network', assigned: 'Shanice', days: 3,
+    subject: 'Recorder keeps dropping off the network', body: 'The recorder loses its connection a few times a day and footage has gaps.',
+    notes: 'Patch lead replaced. Monitoring for the rest of the week.',
+    thread: [{ side: 'client', text: 'It dropped off again around 2 pm today.', hours: 30 },
+             { side: 'etech', text: "Thanks. We've replaced the patch lead and are keeping an eye on it for the rest of the week.", hours: 26 }] },
+  { status: 'On-Site Review', priority: 'Medium', category: 'Camera', assigned: 'Akeem', days: 5,
+    subject: 'Blurry picture on the car park camera', body: 'The car park camera picture has been blurry for about a week.',
+    notes: 'Lens needs cleaning and refocusing. Visit booked.' },
+  { status: 'Waiting on client', priority: 'Medium', category: 'Access Control', assigned: 'Rochelle', days: 4,
+    subject: 'New access cards for three staff members', body: 'Three new staff members start next week and need access cards.',
+    thread: [{ side: 'etech', text: 'Could you send us the names of the three new staff members and which doors each of them should open?', hours: 20, asks: true }] },
+  { status: 'Pending', priority: 'Low', category: 'Power', assigned: 'Marvin', days: 9,
+    subject: 'UPS battery replacement in the server room', body: 'The UPS is beeping and reports that its batteries need replacing.',
+    notes: 'On hold until the replacement batteries arrive.' },
+  { status: 'Resolved', priority: 'High', category: 'Server', assigned: 'Joshua', days: 8, resolvedDays: 6,
+    subject: 'Recording server not saving footage', body: 'No footage was saved overnight on any camera.',
+    notes: 'Replaced the failed drive and rebuilt the array. Recording checked on every camera.' },
+  { status: 'Resolved', priority: 'Medium', category: 'Camera', assigned: 'Roger', days: 34, resolvedDays: 31,
+    subject: 'Camera knocked out of position after the storm', body: 'The camera at the back gate now points at the wall.',
+    notes: 'Re-aimed the camera and tightened the bracket.' },
+];
+const DEMO_SR_BY = 'E-Tech Support';
+function demoClientId(req, res) {
+  if (req.user.role !== 'admin') { res.status(403).json({ error: 'Admin only' }); return null; }
+  if (!dbConnected) { res.status(503).json({ error: 'DB not connected' }); return null; }
+  if (!/^\d{1,9}$/.test(String(req.params.id))) { res.status(404).json({ error: 'Client not found' }); return null; }
+  return Number(req.params.id);
+}
+async function newDemoSrId(db) {
+  for (let i = 0; i < 50; i++) {
+    const srId = `DEMO-${Math.floor(Math.random() * 9000) + 1000}`;
+    if (!(await db.query('SELECT 1 FROM service_requests WHERE sr_id=$1 LIMIT 1', [srId])).rowCount) return srId;
+  }
+  return `DEMO-${Math.floor(Math.random() * 90000) + 10000}`;
+}
+
+app.post('/api/clients/:id/demo', authMiddleware, async (req, res) => {
+  const clientId = demoClientId(req, res);
+  if (!clientId) return;
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const c = (await db.query('SELECT id, name FROM clients WHERE id=$1 FOR UPDATE', [clientId])).rows[0];
+    if (!c) { await db.query('ROLLBACK'); return res.status(404).json({ error: 'Client not found' }); }
+    if ((await db.query('SELECT 1 FROM service_requests WHERE client_id=$1 AND is_demo LIMIT 1', [c.id])).rowCount) {
+      await db.query('ROLLBACK');
+      return res.status(409).json({ error: 'This client already has demo data. Remove it first.' });
+    }
+    const zones = (await db.query(`SELECT DISTINCT name FROM zones WHERE client_id=$1 AND COALESCE(name, '') <> '' ORDER BY name`, [c.id])).rows.map(r => r.name);
+    if (!zones.length) { await db.query('ROLLBACK'); return res.status(409).json({ error: 'Add a zone to this client first: demo requests go on its real zones.' }); }
+    const now = Date.now();
+    const at = days => new Date(now - days * 86400000);
+    const hist = (srId, when, msg) => db.query('INSERT INTO sr_history (sr_id,time,msg,created_at) VALUES ($1,$2,$3,$4)', [srId, when.toLocaleTimeString(), msg, when]);
+    let added = 0;
+    for (const [i, s] of DEMO_SR_SEED.entries()) {
+      const created = at(s.days);
+      const resolved = s.resolvedDays != null ? at(s.resolvedDays) : null;
+      const sr = (await db.query(
+        `INSERT INTO service_requests (client_id,sr_id,subject,client,site,category,priority,assigned_to,status,notes,body,received,created_by,related_hardware,is_demo,created_at,updated_at,resolved_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'[]',true,$14,$15,$16) RETURNING id`,
+        [c.id, await newDemoSrId(db), s.subject, c.name, zones[i % zones.length], s.category, s.priority, s.assigned, s.status, s.notes || null, s.body,
+          exportJamaicaDate.format(created), DEMO_SR_BY, created, resolved || at(Math.min(s.days, 0.1)), resolved])).rows[0];
+      await hist(sr.id, created, 'Created by ' + DEMO_SR_BY);
+      if (isRealTech(s.assigned)) await hist(sr.id, new Date(created.getTime() + 3600000), `Assigned ${s.assigned} by ${DEMO_SR_BY}`);
+      if (s.status !== 'Open') await hist(sr.id, resolved || new Date(created.getTime() + 7200000), `Status: Open → ${s.status} by ${s.assigned}`);
+      for (const m of s.thread || []) {
+        await db.query(`INSERT INTO sr_messages (sr_id, author_user_id, author_name, author_side, body, asks_client, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [sr.id, 'demo', m.side === 'etech' ? s.assigned : 'Site manager', m.side, m.text, m.asks === true, new Date(now - m.hours * 3600000)]);
+      }
+      added++;
+    }
+    await db.query('COMMIT');
+    await logActivity(c.id, req.user.username, 'Created', `Demo data added (${added} service requests)`);
+    res.json({ added });
+  } catch (err) {
+    await db.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally { db.release(); }
+});
+
+// Deletes every demo SR of the client (their history, messages and read
+// marks too) and turns the demo switch off.
+app.delete('/api/clients/:id/demo', authMiddleware, async (req, res) => {
+  const clientId = demoClientId(req, res);
+  if (!clientId) return;
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const c = (await db.query('SELECT id, name, eest_client_id, portal_demo FROM clients WHERE id=$1 FOR UPDATE', [clientId])).rows[0];
+    if (!c) { await db.query('ROLLBACK'); return res.status(404).json({ error: 'Client not found' }); }
+    const ids = (await db.query('SELECT id FROM service_requests WHERE client_id=$1 AND is_demo', [c.id])).rows.map(r => r.id);
+    if (ids.length) {
+      await db.query('DELETE FROM sr_history WHERE sr_id = ANY($1::int[])', [ids]);
+      await db.query('DELETE FROM sr_message_reads WHERE sr_id = ANY($1::int[])', [ids]);
+      await db.query('DELETE FROM sr_messages WHERE sr_id = ANY($1::int[])', [ids]);
+      await db.query('DELETE FROM service_requests WHERE id = ANY($1::int[])', [ids]);
+    }
+    await db.query('UPDATE clients SET portal_demo=false WHERE id=$1', [c.id]);
+    await db.query('COMMIT');
+    if (c.eest_client_id) clearPortalCache(c.eest_client_id);
+    if (ids.length || c.portal_demo) await logActivity(c.id, req.user.username, 'Deleted', `Demo data removed (${ids.length} service requests)`);
+    res.json({ removed: ids.length, portal_demo: false });
+  } catch (err) {
+    await db.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: err.message });
+  } finally { db.release(); }
+});
+
+// PUT { on: true|false } — show the demo SRs and EEST demo projects in this client's portal.
+app.put('/api/clients/:id/demo-portal', authMiddleware, async (req, res) => {
+  const clientId = demoClientId(req, res);
+  if (!clientId) return;
+  if (typeof req.body?.on !== 'boolean') return res.status(400).json({ error: 'on must be true or false' });
+  try {
+    const r = await pool.query('UPDATE clients SET portal_demo=$1 WHERE id=$2 RETURNING eest_client_id, portal_demo', [req.body.on, clientId]);
+    if (!r.rowCount) return res.status(404).json({ error: 'Client not found' });
+    if (r.rows[0].eest_client_id) clearPortalCache(r.rows[0].eest_client_id);
+    res.json({ portal_demo: r.rows[0].portal_demo });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4512,6 +4677,12 @@ const CLIENT_ATTENTION_SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_client_attention_actions ON client_attention_actions (client_id, kind, item_key)`,
 ];
+// Demo data (FEAT-007): demo service requests, and whether the client's
+// portal shows them (and its EEST demo projects).
+const DEMO_SCHEMA = [
+  `ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS portal_demo BOOLEAN NOT NULL DEFAULT false`,
+];
 
 // Same statements as migrations/017_sr_messages.sql. Messages are never
 // edited or deleted. sr_message_reads.user_id is the reader: 'u<id>' for
@@ -4789,7 +4960,7 @@ async function eestReportSections(clientId, range) {
   const reqs = sv.requests || [];
   if (reqs.length) {
     const ids = reqs.map(r => Number(r.camsRequestId)).filter(Number.isInteger);
-    const created = Object.fromEntries((await pool.query('SELECT id, created_at FROM service_requests WHERE client_id=$1 AND id = ANY($2::int[])', [clientId, ids])).rows.map(r => [r.id, r.created_at]));
+    const created = Object.fromEntries((await pool.query('SELECT id, created_at FROM service_requests WHERE client_id=$1 AND id = ANY($2::int[]) AND NOT is_demo', [clientId, ids])).rows.map(r => [r.id, r.created_at]));
     const respond = [], resolve = [];
     for (const r of reqs) {
       const from = new Date(created[r.camsRequestId] || r.receivedAt);
@@ -4829,7 +5000,7 @@ async function buildClientReport(clientId, range) {
   const healthPct = totalAssets > 0 ? ((onlineAssets / totalAssets) * 100).toFixed(1) : '100.0';
 
   const srsPeriod = await pool.query(
-    'SELECT * FROM service_requests WHERE client_id=$1 AND created_at >= $2 AND created_at <= $3 ORDER BY created_at DESC',
+    'SELECT * FROM service_requests WHERE client_id=$1 AND created_at >= $2 AND created_at <= $3 AND NOT is_demo ORDER BY created_at DESC',
     [clientId, start.toISOString(), end.toISOString()]
   );
 
@@ -4837,7 +5008,7 @@ async function buildClientReport(clientId, range) {
   const srsResolved = srsPeriod.rows.filter(sr => sr.status === 'Resolved').length;
 
   const openSRs = await pool.query(
-    "SELECT * FROM service_requests WHERE client_id=$1 AND status != 'Resolved' ORDER BY created_at DESC",
+    "SELECT * FROM service_requests WHERE client_id=$1 AND status != 'Resolved' AND NOT is_demo ORDER BY created_at DESC",
     [clientId]
   );
 
@@ -4917,13 +5088,13 @@ async function buildAdminReport(range) {
   const healthPct = totalAssets > 0 ? ((onlineAssets / totalAssets) * 100).toFixed(1) : '100.0';
 
   const allSRsPeriod = await pool.query(
-    'SELECT * FROM service_requests WHERE created_at >= $1 AND created_at <= $2',
+    'SELECT * FROM service_requests WHERE created_at >= $1 AND created_at <= $2 AND NOT is_demo',
     [start.toISOString(), end.toISOString()]
   );
   const srsCreated = allSRsPeriod.rows.length;
   const srsResolved = allSRsPeriod.rows.filter(sr => sr.status === 'Resolved').length;
 
-  const openSRs = await pool.query("SELECT * FROM service_requests WHERE status != 'Resolved' ORDER BY created_at DESC");
+  const openSRs = await pool.query("SELECT * FROM service_requests WHERE status != 'Resolved' AND NOT is_demo ORDER BY created_at DESC");
   const highPriorityOpen = openSRs.rows.filter(sr => sr.priority === 'High');
 
   // Fetch client_id + status for every asset once (4 queries total instead of 4-per-client),
