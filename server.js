@@ -810,11 +810,12 @@ app.get('/api/cameras', authMiddleware, async (req, res) => {
   }
 });
 
-// Camera login (login_username, login_password) is for admins only: removed
-// from camera rows sent to any other role. Pass no req to remove it always
-// (exports).
+// Camera login (login_username, login_password) is for E-Tech staff only
+// (admins and technicians): removed from camera rows sent to any other role,
+// so client accounts never get it. Pass no req to remove it always (exports).
+const isCamsStaff = req => !!(req && req.user && (req.user.role === 'admin' || req.user.role === 'technician'));
 function withCameraLogin(rows, req) {
-  if (req && req.user && req.user.role === 'admin') return rows;
+  if (isCamsStaff(req)) return rows;
   rows.forEach(r => { delete r.login_username; delete r.login_password; });
   return rows;
 }
@@ -886,22 +887,27 @@ app.put('/api/cameras/:id', authMiddleware, blockAssetEdit, readNextServiceDue, 
         `UPDATE cameras SET name=COALESCE($1,name),zone=COALESCE($2,zone),status=COALESCE($3,status),model=COALESCE($4,model),manufacturer=COALESCE($5,manufacturer),resolution=COALESCE($6,resolution),archiver=COALESCE($7,archiver),ip_address=COALESCE($8,ip_address),mac_address=COALESCE($9,mac_address),warranty=$10,date_cleaned=$11,comments=COALESCE($12,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$13`;
       const params = userClientId ? [name,zone,status,model,manufacturer,resolution,archiver,ip_address,formatMac(mac_address),warranty,date_cleaned,comments,id,userClientId] : [name,zone,status,model,manufacturer,resolution,archiver,ip_address,formatMac(mac_address),warranty,date_cleaned,comments,id];
       await pool.query(query, params);
-      // Camera login: admins only, and only the fields actually sent.
-      const has = k => Object.prototype.hasOwnProperty.call(req.body, k);
-      if (has('login_username') || has('login_password')) {
-        await pool.query('UPDATE cameras SET login_username=COALESCE($1,login_username),login_password=COALESCE($2,login_password) WHERE id=$3',
-          [has('login_username') ? String(req.body.login_username ?? '') : null, has('login_password') ? String(req.body.login_password ?? '') : null, id]);
-      }
     } else {
       const query = userClientId ? 'UPDATE cameras SET status=COALESCE($1,status),comments=COALESCE($2,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$3 AND client_id=$4': 'UPDATE cameras SET status=COALESCE($1,status),comments=COALESCE($2,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$3';
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
     await saveNextServiceDue(req, 'cameras', id, userClientId);
+    // Camera login: E-Tech staff (admins, technicians) only, and only the fields
+    // actually sent. Client bodies never carry it (blockAssetEdit drops it).
+    if (isCamsStaff(req)) await saveCameraLogin(id, req.body);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Camera ${assetName} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+
+async function saveCameraLogin(id, body) {
+  const has = k => Object.prototype.hasOwnProperty.call(body || {}, k);
+  if (!has('login_username') && !has('login_password')) return false;
+  await pool.query('UPDATE cameras SET login_username=COALESCE($1,login_username),login_password=COALESCE($2,login_password) WHERE id=$3',
+    [has('login_username') ? String(body.login_username ?? '').slice(0, 200) : null, has('login_password') ? String(body.login_password ?? '').slice(0, 200) : null, id]);
+  return true;
+}
 
 app.put('/api/cameras/:id/comment', authMiddleware, blockAssetEdit, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
@@ -1464,10 +1470,10 @@ exportRoutes(true);
 // Comments only. The full PUT /api/<type>/:id routes write every date
 // column exactly as sent (so the dashboard's edit forms can clear them),
 // which meant a comment-only PUT from the field app set warranty/purchase/
-// install dates to NULL; this route touches nothing but `comments`. Device
-// status is changed on the dashboard only, so a body with `status` is
-// refused outright. Used only by the field app. E-Tech staff only (admin,
-// technician).
+// install dates to NULL; this route touches nothing but `comments` (and, for
+// cameras, the camera login). Device status is changed on the dashboard only,
+// so a body with `status` is refused outright. Used only by the field app.
+// E-Tech staff only (admin, technician).
 const PATCHABLE_ASSETS = {
   cameras: { label: 'Camera', comments: true },
   doors: { label: 'Door', comments: true },
@@ -1488,23 +1494,32 @@ app.patch('/api/assets/:type/:id', authMiddleware, async (req, res) => {
 
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   if (Object.prototype.hasOwnProperty.call(body, 'status')) return res.status(400).json({ error: "Device status can't be changed from the field app." });
-  if (!spec.comments) return res.status(400).json({ error: `${spec.label}s don't have comments` });
-  if (!Object.prototype.hasOwnProperty.call(body, 'comments')) return res.status(400).json({ error: 'Send comments' });
+  const has = k => Object.prototype.hasOwnProperty.call(body, k);
+  const sendsLogin = type === 'cameras' && (has('login_username') || has('login_password'));
+  if (!sendsLogin) {
+    if (!spec.comments) return res.status(400).json({ error: `${spec.label}s don't have comments` });
+    if (!has('comments')) return res.status(400).json({ error: 'Send comments' });
+  }
   const comments = body.comments;
-  if (comments !== null && typeof comments !== 'string') return res.status(400).json({ error: 'comments must be a string' });
+  if (has('comments') && comments !== null && typeof comments !== 'string') return res.status(400).json({ error: 'comments must be a string' });
+  for (const k of ['login_username', 'login_password']) if (sendsLogin && has(k) && body[k] !== null && typeof body[k] !== 'string') return res.status(400).json({ error: `${k} must be a string` });
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   if (!/^\d+$/.test(id) || Number(id) > 2147483647) return res.status(404).json({ error: 'Device not found' });
 
   try {
-    const result = await pool.query(
-      `UPDATE ${type} SET comments = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *`,
-      [comments, Number(id)]
-    );
-    const asset = result.rows[0];
+    const result = has('comments')
+      ? await pool.query(`UPDATE ${type} SET comments = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *`, [comments, Number(id)])
+      : await pool.query(`UPDATE ${type} SET updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`, [Number(id)]);
+    let asset = result.rows[0];
     if (!asset) return res.status(404).json({ error: 'Device not found' });
+    if (sendsLogin) {
+      await saveCameraLogin(asset.id, body);
+      asset = (await pool.query('SELECT * FROM cameras WHERE id = $1', [asset.id])).rows[0];
+    }
     if (type === 'cameras') withCameraLogin([asset], req);
     const assetClient = await getClientNameById(asset.client_id);
-    await logActivity(asset.client_id || 1, req.user.username, 'Updated', `${spec.label} ${asset.name || id} comment updated (${assetClient})`);
+    const what = [has('comments') && 'comment', sendsLogin && 'login'].filter(Boolean).join(' and ');
+    await logActivity(asset.client_id || 1, req.user.username, 'Updated', `${spec.label} ${asset.name || id} ${what} updated (${assetClient})`);
     res.json({ success: true, data: asset });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

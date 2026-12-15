@@ -2757,6 +2757,15 @@ function deviceDetailHtml(type, d) {
       '<textarea id="device-comment-input" placeholder="Add a comment about this device">' + esc(d.comments || '') + '</textarea></div>' +
       '<button type="button" class="btn block" data-action="save-device-comment"><i class="ti ti-device-floppy" aria-hidden="true"></i> Save comment</button></section>';
   }
+  // Camera login: E-Tech staff only. The server leaves it out for anyone else, and only
+  // admins and technicians can use the field app's device routes.
+  if (type === 'cameras' && ('login_username' in d || 'login_password' in d)) {
+    html += '<section class="detail-section"><h3>Camera login</h3>' +
+      '<div class="field"><label for="cam-login-user">Username</label><input type="text" id="cam-login-user" autocomplete="off" value="' + esc(d.login_username || '') + '"></div>' +
+      '<div class="field"><label for="cam-login-pass">Password</label><input type="text" id="cam-login-pass" autocomplete="off" value="' + esc(d.login_password || '') + '"></div>' +
+      '<button type="button" class="btn block" data-action="save-camera-login"><i class="ti ti-key" aria-hidden="true"></i> Save login</button>' +
+      '<p class="hint">Only E-Tech staff see this; clients never do.</p></section>';
+  }
   if (d.ip_address) {
     html += '<section class="detail-section"><button type="button" class="btn block" data-action="open-controller" data-ip="' + esc(d.ip_address) + '"><i class="ti ti-external-link" aria-hidden="true"></i> Open device page</button>' +
       '<p class="hint">Works on the site network or VPN</p></section>';
@@ -2817,6 +2826,29 @@ async function saveDeviceComment(btn) {
     } else {
       toast("Couldn't save: " + err.message, 'error');
     }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Needs a connection: a login isn't queued offline.
+async function saveCameraLogin(btn) {
+  var cur = currentDevice();
+  if (!cur || cur.type !== 'cameras') return;
+  var user = inTopSheet('#cam-login-user'), pass = inTopSheet('#cam-login-pass');
+  if (!user || !pass) return;
+  var body = { login_username: user.value.trim(), login_password: pass.value };
+  btn.disabled = true;
+  try {
+    await apiCall('/assets/cameras/' + cur.id, { method: 'PATCH', body: JSON.stringify(body) });
+    var dev = findDevice('cameras', cur.id);
+    if (dev) { dev.login_username = body.login_username; dev.login_password = body.login_password; }
+    cacheDataLocally();
+    refreshDeviceSheet();
+    toast('Camera login saved', 'success');
+  } catch (err) {
+    if (err.isAuth) return;
+    toast(err.isOffline ? "You're offline: the camera login can be saved once you're back online" : "Couldn't save: " + err.message, err.isOffline ? 'warning' : 'error');
   } finally {
     btn.disabled = false;
   }
@@ -3000,7 +3032,7 @@ function fieldTourSteps() {
   return [
     { title: 'Welcome to CAMS Field', text: 'CAMS Field puts your service requests, every client\'s devices and your installation jobs on your phone. This quick tour shows you around.' },
     { target: ['#install-card'], title: 'Install the app', text: 'Tap Install to add CAMS Field to your home screen, so it opens full screen like any other app. On an iPhone, open this page in Safari, tap Share, then Add to Home Screen. Install app is also under Profile. If it\'s already on your home screen, you\'re set.' },
-    { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment: pick a client, then a site (zone), then a device. Search by name, site, IP or MAC, or show offline devices only. Tap a device to see its details and add a comment.' },
+    { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment: pick a client, then a site (zone), then a device. Search by name, site, IP or MAC, or show offline devices only. Tap a device to see its details and add a comment. Cameras also show their login (username and password), which you can change; clients never see it.' },
     { target: [tab('tickets')], title: 'Tickets', text: 'Your service requests. Switch between Mine and All and filter by status. Open one to see its history, add a note, change its status or resolve it, or message the client: tick Waiting on client to ask them a question. The badge counts your open tickets, and a dot means unread messages. Tickets tagged Demo are demo data and show under All only.' },
     { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from EEST: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours. Maintenance visits booked in EEST show here too: mark a device Complete when it\'s serviced and its Next Service Due moves three months ahead (or at the client\'s SLA interval).' },
     { target: ['#refresh-btn'], title: 'Working offline', text: 'With no signal, the app shows what\'s saved on this phone. Notes, status changes, comments and installation updates are queued, a badge up here shows how many are waiting, and they sync by themselves when you\'re back online (tap the badge to sync now). Pull down or tap refresh to update.' },
@@ -3178,6 +3210,7 @@ document.addEventListener('click', function(e) {
     case 'ticket-resolve': openResolveSheet(); break;
     case 'confirm-resolve': confirmResolve(el); break;
     case 'save-device-comment': saveDeviceComment(el); break;
+    case 'save-camera-login': saveCameraLogin(el); break;
     case 'open-controller': openController(el.dataset.ip); break;
     case 'inst-project': instOpenProject(el.dataset.id); break;
     case 'inst-mine': instMineOnly = !instMineOnly; renderInstallation(); break;
