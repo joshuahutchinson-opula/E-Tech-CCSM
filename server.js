@@ -232,6 +232,10 @@ app.use((req, res, next) => {
   if (SERVER_ONLY_PATHS.test(p)) return res.status(404).send('Not found');
   next();
 });
+// Self-hosted third-party files (icons, DOMPurify), so a blocked CDN can't break
+// the app. Each lives under a versioned folder, so they can be cached for a year:
+// an upgrade gets a new path.
+app.use('/vendor', express.static(path.join(__dirname, 'vendor'), { maxAge: '365d', immutable: true, fallthrough: false }));
 app.use(express.static(__dirname));
 
 // ============================================================

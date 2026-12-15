@@ -2,7 +2,7 @@
 // Network-first for same-origin pages and assets, so a deploy shows up on
 // the next load; the cached copy is only used when the network fails.
 // /api/ calls and cross-origin requests are never intercepted.
-const CACHE_NAME = 'cams-v2';
+const CACHE_NAME = 'cams-v3';
 const ASSETS = [
   '/',
   '/index.html',
@@ -14,9 +14,10 @@ const ASSETS = [
   '/favicon.png',
   '/192.png',
   '/particles.js',
-  '/tabler-icons.min.css',
-  '/tabler-icons.woff2',
-  '/tabler-icons.woff'
+  '/vendor/tabler-icons-2.47.0/tabler-icons.min.css',
+  '/vendor/tabler-icons-2.47.0/fonts/tabler-icons.woff2',
+  '/vendor/tabler-icons-2.47.0/fonts/tabler-icons.woff',
+  '/vendor/dompurify-3.0.6/purify.min.js'
 ];
 
 self.addEventListener('install', (event) => {
@@ -51,7 +52,7 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(request, { ignoreSearch: url.pathname.startsWith('/tabler-icons') })
+      .catch(() => caches.match(request, { ignoreSearch: url.pathname.startsWith('/vendor/') })
         .then((cached) => cached || (request.mode === 'navigate'
           ? caches.match(url.pathname.startsWith('/mobile') ? '/mobile' : '/')
           : undefined))
