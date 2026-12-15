@@ -215,6 +215,10 @@ pool.connect((err, client, release) => {
     runSchema(DEMO_SCHEMA)
       .then(() => console.log('✅ Demo data columns ready'))
       .catch(e => console.error('❌ Could not add the demo data columns:', e.message));
+    // Door parts from EEST and the controller's MAC on doors (also in migrations/020).
+    runSchema(EEST_DOOR_PARTS_SCHEMA)
+      .then(() => console.log('✅ EEST door parts ready'))
+      .catch(e => console.error('❌ Could not set up EEST door parts:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -1135,6 +1139,10 @@ app.put('/api/doors/:id', authMiddleware, blockAssetEdit, readNextServiceDue, as
       const params = userClientId ? [status,comments,id,userClientId] : [status,comments,id];
       await pool.query(query, params);
     }
+    // The door controller's MAC (staff admins), formatted like every other MAC.
+    if (req.user.role === 'admin' && req.body.mac_address !== undefined) {
+      await pool.query(`UPDATE doors SET mac_address=$1 WHERE id=$2${userClientId ? ' AND client_id=$3' : ''}`, [formatMac(String(req.body.mac_address ?? '')) || '', id, ...(userClientId ? [userClientId] : [])]);
+    }
     await saveNextServiceDue(req, 'doors', id, userClientId);
     await logActivity(assetClientId || userClientId || 1, req.user.username, 'Updated', `Door ${assetName} updated (${assetClient})`);
     res.json({ success: true });
@@ -1339,7 +1347,7 @@ app.put('/api/intrusion/:id', authMiddleware, blockAssetEdit, readNextServiceDue
 // scoped exactly like the matching list route; staff may add ?client_id=.
 const EXPORT_TYPES = {
   cameras: { table: 'cameras', order: 'zone, name', zoned: true, columns: ['name','zone','status','comments','model','manufacturer','resolution','archiver','ip_address','mac_address','warranty','date_cleaned','next_service_due'] },
-  doors: { table: 'doors', order: 'zone,name', zoned: true, columns: ['name','zone','status','tech','reader','lock_type','door_swing','access_type','anti_passback','controller_type','ip_address','install_date','controller_warranty_expiry','reader_warranty_expiry','lock_warranty_expiry','comments','next_service_due'] },
+  doors: { table: 'doors', order: 'zone,name', zoned: true, columns: ['name','zone','status','tech','reader','lock_type','door_swing','access_type','anti_passback','controller_type','ip_address','mac_address','install_date','controller_warranty_expiry','reader_warranty_expiry','lock_warranty_expiry','comments','next_service_due'] },
   servers: { table: 'servers', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','capacity','used','health','apps','serial','warranty_expiry','comments','next_service_due'] },
   switches: { table: 'switches', order: 'zone,name', zoned: true, columns: ['name','zone','status','model','firmware','ip_address','mac','warranty_expiry','comments','next_service_due'],
     // The CSV header stays 'mac' (what the importer reads); the column is mac_address.
@@ -1892,15 +1900,22 @@ app.post('/api/eest-link/retry', authMiddleware, async (req, res) => {
 // hand is kept until EEST has a newer one. eest_asset_sources keeps where it
 // came from (shown to staff only), the last values sent, and whether the
 // device was later removed in EEST (flagged for review, never deleted).
+// Doors normally come as parts (see upsertEestDoorPart); the doors list here
+// is for a door sent whole.
 const EEST_ASSET_COLUMNS = {
   cameras: ['name', 'model', 'manufacturer', 'resolution', 'ip_address', 'mac_address', 'warranty', 'login_username', 'login_password', 'comments'],
-  doors: ['name', 'tech', 'reader', 'lock_type', 'ip_address', 'controller_type', 'door_swing', 'access_type', 'anti_passback', 'install_date', 'controller_warranty_expiry', 'comments'],
+  doors: ['name', 'tech', 'reader', 'lock_type', 'ip_address', 'mac_address', 'controller_type', 'door_swing', 'access_type', 'anti_passback', 'install_date', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry', 'comments'],
   servers: ['name', 'make', 'model', 'serial', 'warranty_expiry', 'comments'],
+  storage: ['name', 'type', 'make', 'model', 'serial', 'warranty_expiry', 'comments'],
   switches: ['name', 'model', 'firmware', 'ip_address', 'mac_address', 'warranty_expiry', 'comments'],
+  intrusion: ['name', 'module', 'sensor_type', 'ip_address', 'warranty_expiry', 'comments'],
+  // Stations and monitors have no comments column.
+  stations: ['name', 'make', 'model', 'ip_address', 'install_date', 'warranty_expiry'],
+  monitors: ['name', 'make', 'model', 'install_date', 'warranty_expiry'],
   software: ['name', 'vendor', 'version', 'warranty_expiry', 'comments'],
 };
-const EEST_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'install_date', 'controller_warranty_expiry']);
-const EEST_ASSET_LABEL = { cameras: 'Camera', doors: 'Door', servers: 'Server', switches: 'Switch', software: 'Software' };
+const EEST_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'install_date', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry']);
+const EEST_ASSET_LABEL = { cameras: 'Camera', doors: 'Door', servers: 'Server', storage: 'Storage device', switches: 'Switch', intrusion: 'Intrusion device', stations: 'Station', monitors: 'Monitor', software: 'Software' };
 
 function eestValue(col, v) {
   if (v === undefined || v === null) return '';
@@ -1914,6 +1929,16 @@ function eestValue(col, v) {
 // What's kept of a value sent: login passwords only as a hash.
 const eestSentForm = (c, v) => (c === 'login_password' && v ? 'sha256:' + crypto.createHash('sha256').update(v).digest('hex') : v);
 
+// Zone: a linked zone by id, else by name (created if new).
+async function eestZoneFor(d, clientId) {
+  let zone = '';
+  const zoneId = Number(d.zone_id);
+  if (Number.isInteger(zoneId) && zoneId > 0) zone = ((await pool.query('SELECT name FROM zones WHERE id=$1 AND client_id=$2', [zoneId, clientId])).rows[0] || {}).name || '';
+  if (!zone) zone = typeof d.zone === 'string' ? d.zone.trim().slice(0, 100) : '';
+  if (zone) await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING', [clientId, zone]);
+  return zone;
+}
+
 async function upsertEestDevice(d, who) {
   const type = d && d.type;
   const cols = EEST_ASSET_COLUMNS[type];
@@ -1921,18 +1946,12 @@ async function upsertEestDevice(d, who) {
   const clientId = Number(d.client_id);
   if (!cols || !eestId || !Number.isInteger(clientId) || clientId <= 0) throw Object.assign(new Error('type, eest_device_id and client_id are required'), { status: 400 });
   if (!(await pool.query('SELECT 1 FROM clients WHERE id=$1', [clientId])).rowCount) throw Object.assign(new Error('CAMS client not found'), { status: 404 });
+  if (type === 'doors' && d.part !== undefined) return upsertEestDoorPart(d, eestId, clientId, who);
   const fields = d.fields || {};
   const values = {};
   for (const c of cols) values[c] = eestValue(c, fields[c]);
-  // Zone: a linked zone by id, else by name (created if new). Software has none.
-  let zone = '';
-  if (type !== 'software') {
-    const zoneId = Number(d.zone_id);
-    if (Number.isInteger(zoneId) && zoneId > 0) zone = ((await pool.query('SELECT name FROM zones WHERE id=$1 AND client_id=$2', [zoneId, clientId])).rows[0] || {}).name || '';
-    if (!zone) zone = typeof d.zone === 'string' ? d.zone.trim().slice(0, 100) : '';
-    if (zone) await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING', [clientId, zone]);
-    values.zone = zone;
-  }
+  // Software has no zone.
+  if (type !== 'software') values.zone = await eestZoneFor(d, clientId);
   values.client_id = String(clientId);
   const src = d.source || {};
   const installedOn = eestValue('install_date', src.installed_on) || null;
@@ -1983,7 +2002,100 @@ async function upsertEestDevice(d, who) {
   return { eest_device_id: eestId, type, id: assetId, created, changed };
 }
 
+// ---- Door parts (EEST devices for access control) ----
+// In EEST a door isn't a device: its reader, lock, controller and other door
+// hardware (exit buttons, door contacts) are, and each belongs to a door by
+// name in its zone (a controller can serve several). Each part fills in its
+// doors' records: reader -> reader (model) and reader warranty; lock -> lock
+// type and lock warranty; controller -> controller type, IP, MAC and
+// controller warranty. Swing, access type and anti-passback are the door's
+// own details. A door is matched on eest_door_id, else (a door sent whole
+// before) on the part's eest_device_id, else by name in its zone, else
+// created. Same rules as every EEST device: an empty value never blanks one,
+// and a value set by hand stays until EEST sends a newer one. Technician and
+// install date fill in only while empty (the first part sets them).
+const DOOR_PART_COLUMNS = {
+  reader: ['reader', 'reader_warranty_expiry'],
+  lock: ['lock_type', 'lock_warranty_expiry'],
+  controller: ['controller_type', 'ip_address', 'mac_address', 'controller_warranty_expiry'],
+  other: [],
+};
+const DOOR_FILL_ONLY = ['tech', 'install_date'];
+
+async function upsertEestDoorPart(d, eestId, clientId, who) {
+  const part = d.part;
+  if (!Object.prototype.hasOwnProperty.call(DOOR_PART_COLUMNS, part)) throw Object.assign(new Error('part must be reader, lock, controller or other'), { status: 400 });
+  const doors = Array.isArray(d.doors) ? d.doors.slice(0, 50) : [];
+  if (!doors.length) throw Object.assign(new Error('doors must list the door(s) this part belongs to'), { status: 400 });
+  const zone = await eestZoneFor(d, clientId);
+  const fields = d.fields || {};
+  const src = d.source || {};
+  const installedOn = eestValue('install_date', src.installed_on) || null;
+  const ids = [], changedAll = new Set();
+  let anyCreated = false;
+  for (const door of doors) {
+    const doorKey = door && typeof door.eest_door_id === 'string' ? door.eest_door_id.trim().slice(0, 100) : '';
+    const doorName = eestValue('name', door && door.name);
+    if (!doorKey || !doorName) throw Object.assign(new Error('Each door needs eest_door_id and name'), { status: 400 });
+    const values = { name: doorName, door_swing: eestValue('door_swing', door.door_swing), access_type: eestValue('access_type', door.access_type), anti_passback: eestValue('anti_passback', door.anti_passback) };
+    for (const c of DOOR_PART_COLUMNS[part]) values[c] = eestValue(c, fields[c]);
+    const fill = Object.fromEntries(DOOR_FILL_ONLY.map(c => [c, eestValue(c, fields[c])]));
+    const existing = (await pool.query('SELECT * FROM doors WHERE eest_door_id=$1', [doorKey])).rows[0]
+      || (await pool.query('SELECT * FROM doors WHERE eest_device_id=$1 AND eest_door_id IS NULL', [eestId])).rows[0]
+      || (await pool.query(`SELECT * FROM doors WHERE client_id=$1 AND LOWER(COALESCE(zone,''))=LOWER($2) AND LOWER(name)=LOWER($3) AND eest_door_id IS NULL ORDER BY id LIMIT 1`, [clientId, zone, doorName])).rows[0];
+    let doorId, created = false;
+    const changed = [];
+    if (!existing) {
+      const row = { eest_door_id: doorKey, status: 'Online', client_id: clientId, zone, ...values, ...fill };
+      const cols = Object.keys(row).filter(c => row[c] !== '');
+      const params = cols.map(c => row[c]);
+      params.push(installedOn, clientId);
+      doorId = (await pool.query(`INSERT INTO doors (${cols.join(',')}, next_service_due) VALUES (${cols.map((_, i) => '$' + (i + 1)).join(',')},
+        (COALESCE($${params.length - 1}::date, CURRENT_DATE) + make_interval(months => ${slaMonthsSql(`$${params.length}::int`)}))::date) RETURNING id`, params)).rows[0].id;
+      created = anyCreated = true;
+    } else {
+      doorId = existing.id;
+      const before = (await pool.query(`SELECT last_sent FROM eest_asset_sources WHERE asset_table='doors' AND asset_id=$1`, [String(doorId)])).rows[0];
+      const last = (before && before.last_sent) || {};
+      const sets = [], params = [];
+      const cur = c => (existing[c] instanceof Date ? exportDate(existing[c]) : existing[c] == null ? '' : String(existing[c]));
+      for (const [c, v] of Object.entries({ ...values, zone })) {
+        if (v === '' || v === (last[c] || '') || cur(c) === v) continue;
+        params.push(v); sets.push(`${c}=$${params.length}`); changed.push(c);
+      }
+      for (const [c, v] of Object.entries(fill)) {
+        if (v === '' || cur(c) !== '') continue;
+        params.push(v); sets.push(`${c}=$${params.length}`); changed.push(c);
+      }
+      if (!existing.eest_door_id) { params.push(doorKey); sets.push(`eest_door_id=$${params.length}`); }
+      if (sets.length) {
+        params.push(doorId);
+        await pool.query(`UPDATE doors SET ${sets.join(',')}, updated_at=CURRENT_TIMESTAMP WHERE id=$${params.length}`, params);
+      }
+    }
+    await pool.query(`INSERT INTO eest_door_parts (eest_device_id, door_id, part) VALUES ($1,$2,$3)
+      ON CONFLICT (eest_device_id, door_id) DO UPDATE SET part=EXCLUDED.part, updated_at=CURRENT_TIMESTAMP`, [eestId, doorId, part]);
+    // last_sent is kept per door, merged across its parts.
+    const lastSent = Object.fromEntries(Object.entries({ ...values, zone }).filter(([, v]) => v !== ''));
+    await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, installed_by, installed_on, project_id, project_name, project_url, last_sent, removed_in_eest_at, updated_at)
+      VALUES ('doors',$1,$2,$3,$4,$5,$6,$7,$8,NULL,CURRENT_TIMESTAMP)
+      ON CONFLICT (asset_table, asset_id) DO UPDATE SET eest_device_id=EXCLUDED.eest_device_id, installed_by=COALESCE(eest_asset_sources.installed_by, EXCLUDED.installed_by),
+        installed_on=COALESCE(eest_asset_sources.installed_on, EXCLUDED.installed_on), project_id=EXCLUDED.project_id, project_name=EXCLUDED.project_name, project_url=EXCLUDED.project_url,
+        last_sent=COALESCE(eest_asset_sources.last_sent, '{}'::jsonb) || EXCLUDED.last_sent, removed_in_eest_at=NULL, updated_at=CURRENT_TIMESTAMP`,
+      [String(doorId), eestId, String(src.installed_by || '').slice(0, 120) || null, installedOn, src.project_id ? String(src.project_id) : null,
+        String(src.project_name || '').slice(0, 200) || null, /^https?:\/\//.test(String(src.project_url || '')) ? String(src.project_url).slice(0, 500) : null, JSON.stringify(lastSent)]);
+    const label = `Door ${doorName}`;
+    if (created) await logActivity(clientId, who, 'Created', `${label} added from EEST (${part})${src.project_name ? ' project ' + src.project_name : ''}`);
+    else if (changed.length) await logActivity(clientId, who, 'Updated', `${label} updated from EEST (${part}): ${changed.map(c => c.replace(/_/g, ' ')).join(', ')}`);
+    ids.push(doorId);
+    changed.forEach(c => changedAll.add(c));
+  }
+  return { eest_device_id: eestId, type: 'doors', id: ids[0], ids, created: anyCreated, changed: [...changedAll] };
+}
+
 // POST { devices: [{ eest_device_id, type, client_id, zone_id?, zone?, fields, source }] }
+// A door part also has part (reader|lock|controller|other) and doors:
+// [{ eest_door_id, name, door_swing, access_type, anti_passback }].
 // Returns one result per device, in order; one failing doesn't stop the rest.
 app.post('/api/integrations/eest/assets', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
@@ -2005,9 +2117,20 @@ app.post('/api/integrations/eest/assets/removed', eestAuth, async (req, res) => 
   if (!eestId) return res.status(400).json({ error: 'eest_device_id is required' });
   try {
     let flagged = 0;
+    const doorsFlagged = new Set();
+    // A door part: each door it filled in is flagged.
+    const parts = (await pool.query('SELECT p.door_id, p.part, d.name, d.client_id FROM eest_door_parts p JOIN doors d ON d.id = p.door_id WHERE p.eest_device_id=$1', [eestId])).rows;
+    for (const p of parts) {
+      await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, removed_in_eest_at) VALUES ('doors',$1,$2,CURRENT_TIMESTAMP)
+        ON CONFLICT (asset_table, asset_id) DO UPDATE SET removed_in_eest_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`, [String(p.door_id), eestId]);
+      await pool.query('DELETE FROM eest_door_parts WHERE eest_device_id=$1 AND door_id=$2', [eestId, p.door_id]);
+      await logActivity(p.client_id, req.user.username, 'Updated', `Door ${p.name}: its ${p.part === 'other' ? 'door hardware' : p.part} was removed in EEST${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
+      doorsFlagged.add(p.door_id);
+      flagged++;
+    }
     for (const t of Object.keys(EEST_ASSET_COLUMNS)) {
       const a = (await pool.query(`SELECT id, name, client_id FROM ${t} WHERE eest_device_id=$1`, [eestId])).rows[0];
-      if (!a) continue;
+      if (!a || (t === 'doors' && doorsFlagged.has(a.id))) continue;
       await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, removed_in_eest_at) VALUES ($1,$2,$3,CURRENT_TIMESTAMP)
         ON CONFLICT (asset_table, asset_id) DO UPDATE SET removed_in_eest_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`, [t, String(a.id), eestId]);
       await logActivity(a.client_id, req.user.username, 'Updated', `${EEST_ASSET_LABEL[t]} ${a.name} was removed in EEST${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
@@ -4682,6 +4805,22 @@ const CLIENT_ATTENTION_SCHEMA = [
 const DEMO_SCHEMA = [
   `ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS portal_demo BOOLEAN NOT NULL DEFAULT false`,
+];
+// Door parts from EEST: a door's reader, lock, controller and other hardware
+// each fill in the door's record. eest_door_id is EEST's door; eest_door_parts
+// says which EEST devices fill which doors (a controller can serve several).
+const EEST_DOOR_PARTS_SCHEMA = [
+  `ALTER TABLE doors ADD COLUMN IF NOT EXISTS eest_door_id TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS doors_eest_door_id_key ON doors (eest_door_id) WHERE eest_door_id IS NOT NULL`,
+  `ALTER TABLE doors ADD COLUMN IF NOT EXISTS mac_address TEXT`,
+  `CREATE TABLE IF NOT EXISTS eest_door_parts (
+    eest_device_id TEXT NOT NULL,
+    door_id INTEGER NOT NULL REFERENCES doors(id) ON DELETE CASCADE,
+    part TEXT NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (eest_device_id, door_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_eest_door_parts_door ON eest_door_parts (door_id)`,
 ];
 
 // Same statements as migrations/017_sr_messages.sql. Messages are never
