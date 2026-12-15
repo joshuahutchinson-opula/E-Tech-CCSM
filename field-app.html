@@ -468,6 +468,7 @@
       position: absolute; top: 6px; left: calc(50% + 6px); min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px;
       background: #d92d4b; color: #ffffff; font-size: 12px; font-weight: 700; line-height: 20px; text-align: center;
     }
+    .tab-dot { position: absolute; top: 7px; left: calc(50% - 20px); width: 10px; height: 10px; border-radius: 50%; background: var(--accent); border: 2px solid var(--surface); }
 
     /* ---------- Toasts ---------- */
     .toast-container {
@@ -536,6 +537,13 @@
     .timeline .tl-when { display: block; font-size: 12px; color: var(--text-3); }
     .hw-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; margin: 0 6px 6px 0; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--border); font-size: 14px; }
     .hint { font-size: 13px; color: var(--text-3); margin-top: 6px; }
+    .chat { display: flex; flex-direction: column; gap: 8px; }
+    .msg { max-width: 88%; padding: 9px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); font-size: 14px; }
+    .msg.mine { align-self: flex-end; }
+    .msg .pre { white-space: pre-wrap; word-break: break-word; }
+    .msg-meta { font-size: 12px; color: var(--text-3); margin-top: 4px; }
+    .msg-ask { font-size: 12px; font-weight: 700; color: var(--st-pending); margin-bottom: 3px; }
+    .chat-ask { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: 14px; }
 
     .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
     .field label { font-size: 14px; font-weight: 600; color: var(--text-2); }
@@ -704,7 +712,7 @@
 
   <nav class="tabbar" aria-label="Main">
     <button type="button" data-action="tab" data-tab="home" aria-current="page"><i class="ti ti-home" aria-hidden="true"></i>Home</button>
-    <button type="button" data-action="tab" data-tab="tickets"><i class="ti ti-ticket" aria-hidden="true"></i>Tickets<span class="tab-badge" id="ticket-badge" hidden></span></button>
+    <button type="button" data-action="tab" data-tab="tickets"><i class="ti ti-ticket" aria-hidden="true"></i>Tickets<span class="tab-badge" id="ticket-badge" hidden></span><span class="tab-dot" id="ticket-unread-dot" hidden></span></button>
     <button type="button" data-action="tab" data-tab="devices"><i class="ti ti-devices" aria-hidden="true"></i>Devices</button>
     <button type="button" data-action="tab" data-tab="installation"><i class="ti ti-checklist" aria-hidden="true"></i>Installation</button>
     <button type="button" data-action="tab" data-tab="profile"><i class="ti ti-user-circle" aria-hidden="true"></i>Profile</button>
@@ -832,11 +840,11 @@ var ASSET_TYPES = [
 var ASSET_TYPE = {};
 ASSET_TYPES.forEach(function(t) { ASSET_TYPE[t.key] = t; });
 
-var SR_STATUS_OPTIONS = ['Open', 'In Progress', 'On-Site Review', 'Pending', 'Resolved'];
-var STATUS_CLASS = { 'Open': 'st-open', 'In Progress': 'st-progress', 'On-Site Review': 'st-onsite', 'Pending': 'st-pending', 'Resolved': 'st-resolved', 'Retracted': 'st-retracted' };
+var SR_STATUS_OPTIONS = ['Open', 'In Progress', 'On-Site Review', 'Waiting on client', 'Pending', 'Resolved'];
+var STATUS_CLASS = { 'Open': 'st-open', 'In Progress': 'st-progress', 'On-Site Review': 'st-onsite', 'Waiting on client': 'st-pending', 'Pending': 'st-pending', 'Resolved': 'st-resolved', 'Retracted': 'st-retracted' };
 var TICKET_CHIPS = [
   { key: 'active', label: 'Active' }, { key: 'urgent', label: 'Urgent' },
-  { key: 'Open', label: 'Open' }, { key: 'In Progress', label: 'In Progress' }, { key: 'On-Site Review', label: 'On-Site Review' }, { key: 'Pending', label: 'Pending' },
+  { key: 'Open', label: 'Open' }, { key: 'In Progress', label: 'In Progress' }, { key: 'On-Site Review', label: 'On-Site Review' }, { key: 'Waiting on client', label: 'Waiting on client' }, { key: 'Pending', label: 'Pending' },
   { key: 'resolved7', label: 'Resolved this week' }, { key: 'Resolved', label: 'Resolved' }, { key: 'Retracted', label: 'Retracted' }, { key: 'all', label: 'All' }
 ];
 
@@ -1376,7 +1384,8 @@ async function doLoadData(opts) {
         apiCall('/service-requests'),
         apiCall('/activity-log?limit=50'),
         apiCall('/client-names'),
-        loadInstallJobs()
+        loadInstallJobs(),
+        apiCall('/service-requests/message-summary').catch(function() { return null; })
       ])
     );
     ASSET_TYPES.forEach(function(t, i) { ASSETS[t.key] = results[i] || []; });
@@ -1384,6 +1393,7 @@ async function doLoadData(opts) {
     SERVICE_REQUESTS = results[n] || [];
     AUDIT_LOG = results[n + 1] || [];
     setClients(results[n + 2] || []);
+    if (results[n + 4]) setMessageSummary(results[n + 4]);
     dataLoaded = true;
     lastLoadFailed = false;
     lastUpdatedAt = new Date().toISOString();
@@ -1539,8 +1549,10 @@ function renderBadges() {
   var b = document.getElementById('ticket-badge');
   b.hidden = n === 0;
   b.textContent = n > 99 ? '99+' : String(n);
+  var unread = Object.keys(MSG_SUMMARY).reduce(function(a, k) { return a + (MSG_SUMMARY[k].unread || 0); }, 0);
+  document.getElementById('ticket-unread-dot').hidden = unread === 0;
   var tabBtn = document.querySelector('.tabbar button[data-tab="tickets"]');
-  tabBtn.setAttribute('aria-label', 'Tickets' + (n ? ', ' + plural(n, 'open ticket') + ' assigned to you' : ''));
+  tabBtn.setAttribute('aria-label', 'Tickets' + (n ? ', ' + plural(n, 'open ticket') + ' assigned to you' : '') + (unread ? ', ' + plural(unread, 'unread message') : ''));
 }
 
 function skeletons(n, h) {
@@ -1601,7 +1613,7 @@ function ticketCard(r) {
   var sla = getSLAClass(r);
   var showWho = ticketScope === 'all' || !isMine(r);
   return '<button type="button" class="ticket-card sla-left-' + (isOpenTicket(r) ? sla : 'none') + '" data-action="open-ticket" data-id="' + esc(r.id) + '">' +
-    '<span class="tc-top"><span class="tc-id">' + esc(r.sr_id || 'No ID') + '</span>' + priorityBadge(r.priority) + statusBadge(r.status) + '</span>' +
+    '<span class="tc-top"><span class="tc-id">' + esc(r.sr_id || 'No ID') + '</span>' + priorityBadge(r.priority) + statusBadge(r.status) + unreadBadge(r) + '</span>' +
     '<span class="tc-subject">' + esc(r.subject || '(no subject)') + '</span>' +
     '<span class="tc-meta"><span><i class="ti ti-building" aria-hidden="true"></i>' + esc((r.client || '—') + ' · ' + (r.site || '—')) + '</span>' +
     '<span class="sla sla-' + sla + '"><i class="ti ti-clock" aria-hidden="true"></i>' + esc(getSLAText(r)) + '</span>' +
@@ -2518,6 +2530,7 @@ function ticketDetailHtml(r) {
         (r.resolved_at ? '<dt>Resolved</dt><dd>' + esc(fmtDateTime(r.resolved_at)) + '</dd>' : '') +
       '</dl></div>' +
     '<section class="detail-section"><h3>Description</h3><p class="pre">' + (r.body ? esc(r.body) : '<span class="muted">No description</span>') + '</p></section>' +
+    chatHtml(r) +
     '<section class="detail-section"><h3>Notes</h3><p class="pre" id="ticket-notes">' + (r.notes ? esc(r.notes) : '<span class="muted">No notes yet</span>') + '</p></section>' +
     (hw.length ? '<section class="detail-section"><h3>Related devices</h3>' + hw.map(function(h) { return '<span class="hw-chip"><i class="ti ti-cpu" aria-hidden="true"></i>' + esc(h.name || h.type || 'Device') + '</span>'; }).join('') + '</section>' : '') +
     '<section class="detail-section"><h3>Timeline</h3>' + (hist.length
@@ -2537,7 +2550,72 @@ function ticketActionsHtml(r) {
 function openTicketDetail(id) {
   var r = findTicket(id);
   if (!r) { toast('That ticket is no longer in the list. Refresh and try again.', 'warning'); return; }
+  if (chatState.id !== r.id) chatState = { id: r.id, messages: null, draft: '', ask: false };
   openSheet({ title: r.sr_id || 'Service request', html: ticketDetailHtml(r), actions: ticketActionsHtml(r), full: true, kind: 'ticket', data: { id: r.id } });
+  loadTicketMessages(r.id);
+}
+
+// ---------- Messages (FEAT-005) ----------
+// A chat with the client on each ticket. Ticking "Waiting on client" asks
+// them a question (the ticket becomes Waiting on client until they reply).
+// Needs a connection: nothing is queued offline.
+var chatState = { id: null, messages: null, draft: '', ask: false, error: null };
+var MSG_SUMMARY = {};
+function setMessageSummary(rows) { var m = {}; (rows || []).forEach(function(r) { m[r.id] = r; }); MSG_SUMMARY = m; }
+function unreadBadge(r) {
+  var s = MSG_SUMMARY[r.id];
+  return s && s.unread ? '<span class="badge st-progress" title="Unread messages"><i class="ti ti-message" aria-hidden="true"></i>' + s.unread + '<span class="sr-only"> unread</span></span>' : '';
+}
+function chatListHtml(r) {
+  var msgs = chatState.id === r.id ? chatState.messages : null;
+  if (chatState.id === r.id && chatState.error) return '<p class="muted">' + esc(chatState.error) + '</p>';
+  if (!msgs) return '<p class="muted">Loading messages…</p>';
+  if (!msgs.length) return '<p class="muted">No messages yet. Write one below to ask the client a question.</p>';
+  return msgs.map(function(m) {
+    return '<div class="msg' + (m.author_side === 'etech' ? ' mine' : '') + '">' +
+      (m.asks_client ? '<div class="msg-ask"><i class="ti ti-help-circle" aria-hidden="true"></i> Question for the client</div>' : '') +
+      '<div class="pre">' + esc(m.body) + '</div>' +
+      '<div class="msg-meta">' + esc(m.author_name) + ' · ' + (m.author_side === 'etech' ? 'E-Tech' : 'Client') + ' · ' + esc(fmtDateTime(m.created_at)) + '</div></div>';
+  }).join('');
+}
+function chatHtml(r) {
+  var mine = chatState.id === r.id;
+  return '<section class="detail-section"><h3>Messages</h3><div class="chat" id="ticket-chat">' + chatListHtml(r) + '</div>' +
+    '<div class="field" style="margin-top:10px;margin-bottom:4px;"><label for="chat-text" class="sr-only">Message</label><textarea id="chat-text" maxlength="2000" placeholder="Write a message to the client">' + esc(mine ? chatState.draft : '') + '</textarea></div>' +
+    (isOpenTicket(r) ? '<label class="chat-ask"><input type="checkbox" id="chat-ask"' + (mine && chatState.ask ? ' checked' : '') + '> Waiting on client (ask the client)</label>' : '') +
+    '<button type="button" class="btn" data-action="send-message"><i class="ti ti-send" aria-hidden="true"></i> Send</button></section>';
+}
+async function loadTicketMessages(id) {
+  try {
+    var res = await apiCall('/service-requests/' + id + '/messages');
+    if (chatState.id !== id) return;
+    chatState.messages = res.messages || [];
+    chatState.error = null;
+    if (MSG_SUMMARY[id] && MSG_SUMMARY[id].unread) { MSG_SUMMARY[id].unread = 0; renderBadges(); if (currentTab === 'tickets') renderTickets(); }
+  } catch (err) {
+    if (err.isAuth || chatState.id !== id) return;
+    chatState.error = err.isOffline ? 'Messages need a connection.' : "Couldn't load messages: " + err.message;
+  }
+  var box = document.getElementById('ticket-chat'), r = findTicket(id);
+  if (box && r) box.innerHTML = chatListHtml(r);
+}
+async function sendTicketMessage(btn) {
+  var r = currentTicket(), input = document.getElementById('chat-text');
+  if (!r || !input) return;
+  var text = input.value.trim();
+  if (!text) { toast('Type a message first', 'warning'); input.focus(); return; }
+  var askEl = document.getElementById('chat-ask'), ask = !!(askEl && askEl.checked);
+  btn.disabled = true;
+  try {
+    var res = await apiCall('/service-requests/' + r.id + '/messages', { method: 'POST', body: JSON.stringify({ body: text, waiting_on_client: ask }) });
+    chatState = { id: r.id, messages: (chatState.id === r.id && chatState.messages ? chatState.messages : []).concat([res.message]), draft: '', ask: false, error: null };
+    if (res.status && res.status !== r.status) { r.status = res.status; cacheDataLocally(); renderAll(); }
+    refreshTicketSheet();
+    toast(ask ? 'Sent. Waiting on the client.' : 'Message sent', 'success');
+  } catch (err) {
+    if (err.isAuth) return;
+    toast(err.isOffline ? "You're offline. Messages need a connection; your text is kept." : "Couldn't send: " + err.message, err.isOffline ? 'warning' : 'error');
+  } finally { btn.disabled = false; }
 }
 function refreshTicketSheet() {
   sheetStack.forEach(function(s) {
@@ -2922,7 +3000,7 @@ function fieldTourSteps() {
     { title: 'Welcome to CAMS Field', text: 'CAMS Field puts your service requests, every client\'s devices and your installation jobs on your phone. This quick tour shows you around.' },
     { target: ['#install-card'], title: 'Install the app', text: 'Tap Install to add CAMS Field to your home screen, so it opens full screen like any other app. On an iPhone, open this page in Safari, tap Share, then Add to Home Screen. Install app is also under Profile. If it\'s already on your home screen, you\'re set.' },
     { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment: pick a client, then a site (zone), then a device. Search by name, site, IP or MAC, or show offline devices only. Tap a device to see its details and add a comment.' },
-    { target: [tab('tickets')], title: 'Tickets', text: 'Your service requests. Switch between Mine and All and filter by status. Open one to see its history, add a note, change its status or resolve it. The badge counts your open tickets.' },
+    { target: [tab('tickets')], title: 'Tickets', text: 'Your service requests. Switch between Mine and All and filter by status. Open one to see its history, add a note, change its status or resolve it, or message the client: tick Waiting on client to ask them a question. The badge counts your open tickets, and a dot means unread messages.' },
     { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from EEST: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours. Maintenance visits booked in EEST show here too: mark a device Complete when it\'s serviced and its Next Service Due moves three months ahead (or at the client\'s SLA interval).' },
     { target: ['#refresh-btn'], title: 'Working offline', text: 'With no signal, the app shows what\'s saved on this phone. Notes, status changes, comments and installation updates are queued, a badge up here shows how many are waiting, and they sync by themselves when you\'re back online (tap the badge to sync now). Pull down or tap refresh to update.' },
     { target: [tab('profile')], title: 'Need help?', text: 'Profile has your theme, Sync now and Log out, and Help, which replays this tour. If something in CAMS Field isn\'t working, email support@e-techsystemsja.com.', last: true }
@@ -3094,6 +3172,7 @@ document.addEventListener('click', function(e) {
     case 'open-ticket': openTicketDetail(el.dataset.id); break;
     case 'open-device': openDeviceDetail(el.dataset.id, el.dataset.type); break;
     case 'ticket-note': openNoteSheet(); break;
+    case 'send-message': sendTicketMessage(el); break;
     case 'save-note': saveNote(el); break;
     case 'ticket-resolve': openResolveSheet(); break;
     case 'confirm-resolve': confirmResolve(el); break;
@@ -3108,12 +3187,14 @@ document.addEventListener('click', function(e) {
 });
 document.addEventListener('change', function(e) {
   if (e.target.dataset && e.target.dataset.instField) e.target.dataset.dirty = '1';
+  if (e.target.id === 'chat-ask') chatState.ask = e.target.checked;
   if (e.target.matches('[data-action-change="ticket-status"]')) changeTicketStatus(e.target);
   else if (e.target.matches('[data-action-change="inst-photo"]')) addInstallPhoto(e.target);
 });
 var searchTimer = null;
 document.addEventListener('input', function(e) {
   if (e.target.dataset && e.target.dataset.instField) { e.target.dataset.dirty = '1'; return; }
+  if (e.target.id === 'chat-text') { chatState.draft = e.target.value; return; }
   if (e.target.id !== 'ticket-search' && e.target.id !== 'device-search') return;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(function() { if (e.target.id === 'ticket-search') renderTickets(); else renderDevices(); }, 120);

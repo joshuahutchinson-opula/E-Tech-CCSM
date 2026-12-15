@@ -203,6 +203,10 @@ pool.connect((err, client, release) => {
       .then(() => { console.log('✅ Client SLA columns ready'); return Promise.all([queueServiceDueIfNeeded(), queueRenewalsIfNeeded()]); })
       .then(() => runEestOutbox())
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
+    // Service request chat (also in migrations/017).
+    runSchema(SR_MESSAGE_SCHEMA)
+      .then(() => console.log('✅ SR message tables ready'))
+      .catch(e => console.error('❌ Could not create SR message tables:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -1771,6 +1775,14 @@ const EEST_SENDERS = {
       assigned_to: sr.assigned_to, url: process.env.APP_URL || 'https://e-tech-cams.up.railway.app'
     });
   },
+  // One SR chat message (FEAT-005), shown on the SR's EEST support task as a comment.
+  async 'sr-message'(ref) {
+    const m = (await pool.query('SELECT * FROM sr_messages WHERE id=$1', [ref])).rows[0];
+    if (!m) return;
+    await callEest('POST', '/service-requests/messages', {
+      message_id: m.id, request_id: m.sr_id, side: m.author_side, author: m.author_name, body: m.body, created_at: m.created_at
+    });
+  },
 };
 
 async function runEestOutbox() {
@@ -2350,7 +2362,7 @@ app.get('/api/service-requests', authMiddleware, async (req, res) => {
 // Paged, filtered search for the dashboard's SR tab. The plain GET above is
 // deliberately left alone — field-app.html and several dashboard widgets
 // (urgent list, ticker, related SRs, export) rely on its full response.
-const SR_STATUSES = ['Open', 'In Progress', 'On-Site Review', 'Pending', 'Resolved', 'Retracted'];
+const SR_STATUSES = ['Open', 'In Progress', 'On-Site Review', 'Waiting on client', 'Pending', 'Resolved', 'Retracted'];
 const SR_TIME_ZONE = 'America/Jamaica';
 const SR_SEARCH_COLUMNS = ['sr_id', 'subject', 'client', 'site', 'category', 'assigned_to', 'notes', 'body'];
 const SR_OPEN = `COALESCE(status, '') NOT IN ('Resolved', 'Retracted')`;
@@ -2364,7 +2376,7 @@ const SR_SORTS = {
   client: 'LOWER(client)',
   site: 'LOWER(site)',
   priority: `CASE WHEN priority ILIKE '%high%' THEN 3 WHEN priority ILIKE '%medium%' THEN 2 WHEN priority ILIKE '%low%' THEN 1 END`,
-  status: `array_position(ARRAY['Open','In Progress','On-Site Review','Pending','Resolved','Retracted'], status)`,
+  status: `array_position(ARRAY['Open','In Progress','On-Site Review','Waiting on client','Pending','Resolved','Retracted'], status)`,
   assigned_to: `LOWER(NULLIF(assigned_to, ''))`,
   age: SR_AGE,
 };
@@ -2713,6 +2725,139 @@ app.post('/api/service-requests/:id/transfer', authMiddleware, async (req, res) 
     const updated = await pool.query('SELECT * FROM service_requests WHERE id=$1', [id]);
     notifyEest(updated.rows[0]);
     res.json({ success: true, data: updated.rows[0] });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- SR chat (FEAT-005) ----
+// A short thread on every SR between E-Tech staff and the client's users.
+// Plain text (escaped wherever it's shown), never edited or deleted. Staff
+// can mark a message as a question for the client, which sets the SR to
+// "Waiting on client"; the client's reply puts it back to In Progress.
+const SR_MESSAGE_MAX = 2000;
+const SR_WAITING = 'Waiting on client';
+function isEtechStaff(req) { return req.user.role === 'admin' || req.user.role === 'technician'; }
+// Who is reading, for unread counts.
+function srReaderKey(req) {
+  return isClientAccount(req) ? 'u' + req.user.id : 'staff:' + String(req.user.username || req.user.email || req.user.id || '').toLowerCase();
+}
+// Client admins see all of their client's SRs; client users those at a site
+// in their zones, or that they raised.
+function clientCanSeeSr(req, sr) {
+  if (!sr || sr.client_id !== req.user.client_id) return false;
+  if (req.user.role !== 'client_user') return true;
+  return (req.user.zones || []).includes(sr.site) || String(sr.created_by || '').toLowerCase() === String(req.user.email || '').toLowerCase();
+}
+// The SR if this user may read and post on it, else null.
+async function srForMessages(req, id) {
+  if (!/^\d{1,9}$/.test(String(id))) return null;
+  const sr = (await pool.query('SELECT * FROM service_requests WHERE id=$1', [id])).rows[0];
+  if (!sr) return null;
+  if (isClientAccount(req)) return clientCanSeeSr(req, sr) ? sr : null;
+  return isEtechStaff(req) ? sr : null;
+}
+const srMessageOut = m => ({ id: m.id, sr_id: m.sr_id, author_name: m.author_name, author_side: m.author_side, body: m.body, asks_client: m.asks_client, created_at: m.created_at });
+async function markSrRead(srId, reader) {
+  await pool.query(`INSERT INTO sr_message_reads (sr_id, user_id, last_read_id, last_read_at)
+      SELECT $1, $2, COALESCE(MAX(id), 0), CURRENT_TIMESTAMP FROM sr_messages WHERE sr_id = $1
+    ON CONFLICT (sr_id, user_id) DO UPDATE SET last_read_id = GREATEST(sr_message_reads.last_read_id, EXCLUDED.last_read_id), last_read_at = CURRENT_TIMESTAMP`,
+    [srId, reader]);
+}
+
+// Staff message: the client user who raised the SR and the client's admins.
+// Client message: support@ and the SR's assigned technicians. One email each,
+// through the shared mailbox.
+async function emailSrMessage(sr, msg) {
+  const token = await getValidGraphToken();
+  if (!token) return console.error('Cannot send SR message email — no Graph token available for the shared mailbox');
+  const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
+  const fromEtech = msg.author_side === 'etech';
+  const heading = fromEtech ? `E-Tech replied to ${sr.sr_id}` : `${msg.author_name} replied on ${sr.sr_id}`;
+  const subject = `[CAMS] ${heading} · ${sr.subject || 'Service request'}`;
+  const html = `<h2>${escapeHtml(heading)}</h2>` +
+    `<p><strong>Subject:</strong> ${escapeHtml(sr.subject || '—')}</p><p><strong>Site:</strong> ${escapeHtml(sr.site || '—')}</p>` +
+    (msg.asks_client ? '<p><strong>E-Tech is waiting for your reply.</strong></p>' : '') +
+    `<blockquote style="border-left:3px solid #6366f1;margin:12px 0;padding:8px 12px;white-space:pre-wrap;">${escapeHtml(msg.body)}</blockquote>` +
+    `<p><strong>From:</strong> ${escapeHtml(msg.author_name)}</p>` +
+    `<p><a href="${appUrl}" style="display:inline-block;padding:10px 18px;background:#6366f1;color:#ffffff;border-radius:6px;text-decoration:none;">Open in CAMS</a></p>`;
+  let to;
+  if (fromEtech) {
+    if (!sr.client_id) return;
+    to = (await pool.query(`SELECT DISTINCT LOWER(email) AS email FROM users WHERE client_id=$1 AND status='active' AND (role='client_admin' OR LOWER(email)=LOWER($2))`,
+      [sr.client_id, sr.created_by || ''])).rows.map(r => r.email);
+  } else {
+    to = [ADMIN_EMAIL, ...parseAssignees(sr.assigned_to).map(n => TECH_EMAILS[n]).filter(Boolean)];
+  }
+  for (const email of [...new Set(to)]) await sendEmailNotification(email, subject, html, `Bearer ${token}`);
+}
+
+// For each SR the user can see that has messages: the unread count and, while
+// it's Waiting on client, the latest question (client "Needs your attention").
+app.get('/api/service-requests/message-summary', authMiddleware, async (req, res) => {
+  if (!isClientAccount(req) && !isEtechStaff(req)) return res.status(403).json({ error: 'Not authorized' });
+  if (!dbConnected) return res.json([]);
+  try {
+    const reader = srReaderKey(req);
+    const clientId = isClientAccount(req) ? req.user.client_id : null;
+    const rows = (await pool.query(`
+      SELECT s.id, s.sr_id AS sr_code, s.site, s.created_by, s.client_id, s.status,
+        COUNT(*) FILTER (WHERE m.id > COALESCE(r.last_read_id, 0) AND COALESCE(m.author_user_id, '') <> $1)::int AS unread,
+        COUNT(*)::int AS total,
+        (SELECT row_to_json(q) FROM (SELECT body, author_name, created_at FROM sr_messages WHERE sr_id = s.id AND author_side = 'etech' ORDER BY id DESC LIMIT 1) q) AS last_etech
+      FROM sr_messages m
+      JOIN service_requests s ON s.id = m.sr_id
+      LEFT JOIN sr_message_reads r ON r.sr_id = m.sr_id AND r.user_id = $1
+      WHERE ($2::int IS NULL OR s.client_id = $2)
+      GROUP BY s.id, s.sr_id, s.site, s.created_by, s.client_id, s.status`, [reader, clientId])).rows;
+    const visible = isClientAccount(req) ? rows.filter(r => clientCanSeeSr(req, r)) : rows;
+    res.json(visible.map(r => ({
+      id: r.id, sr_id: r.sr_code, unread: r.unread, total: r.total,
+      question: r.status === SR_WAITING && r.last_etech ? r.last_etech : null,
+    })));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// The thread, oldest first. Reading it clears the reader's unread count.
+app.get('/api/service-requests/:id/messages', authMiddleware, async (req, res) => {
+  if (!dbConnected) return res.json({ messages: [] });
+  try {
+    const sr = await srForMessages(req, req.params.id);
+    if (!sr) return res.status(404).json({ error: 'Service request not found' });
+    const rows = (await pool.query('SELECT * FROM sr_messages WHERE sr_id=$1 ORDER BY id', [sr.id])).rows;
+    await markSrRead(sr.id, srReaderKey(req));
+    res.json({ messages: rows.map(srMessageOut), status: sr.status });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Body: { body, waiting_on_client } (waiting_on_client: staff only, open SRs).
+app.post('/api/service-requests/:id/messages', authMiddleware, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const text = typeof req.body?.body === 'string' ? req.body.body.replace(/\r\n?/g, '\n').trim() : '';
+  if (!text) return res.status(400).json({ error: 'Write a message first' });
+  if (text.length > SR_MESSAGE_MAX) return res.status(400).json({ error: `Messages can be up to ${SR_MESSAGE_MAX} characters` });
+  try {
+    const sr = await srForMessages(req, req.params.id);
+    if (!sr) return res.status(404).json({ error: 'Service request not found' });
+    const fromClient = isClientAccount(req);
+    const name = fromClient ? (req.user.email || 'Client') : (req.user.username || 'E-Tech');
+    const open = !['Resolved', 'Retracted'].includes(sr.status);
+    const asks = !fromClient && open && req.body.waiting_on_client === true;
+    const reader = srReaderKey(req);
+    const msg = (await pool.query(
+      `INSERT INTO sr_messages (sr_id, author_user_id, author_name, author_side, body, asks_client) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [sr.id, reader, name, fromClient ? 'client' : 'etech', text, asks])).rows[0];
+    await markSrRead(sr.id, reader);
+    let status = sr.status;
+    if (asks) status = SR_WAITING;
+    else if (fromClient && sr.status === SR_WAITING) status = 'In Progress';
+    if (status !== sr.status) {
+      await pool.query('UPDATE service_requests SET status=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2', [status, sr.id]);
+      await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [sr.id, new Date().toLocaleTimeString(), `Status: ${sr.status || '—'} → ${status} by ${name}`]);
+    }
+    await logActivity(sr.client_id || 1, name, 'Message', `SR ${sr.sr_id}: message from ${fromClient ? 'the client' : 'E-Tech'}` + (status !== sr.status ? ` (now ${status})` : ''));
+    queueEest('sr-message', msg.id);
+    if (status !== sr.status) notifyEest({ ...sr, status });
+    res.json({ message: srMessageOut(msg), status });
+    emailSrMessage({ ...sr, status }, msg).catch(err => console.error('SR message email failed:', err.message));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4127,6 +4272,31 @@ const CLIENT_SLA_SCHEMA = [
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_start DATE`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_end DATE`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_interval_months INTEGER NOT NULL DEFAULT 3`,
+];
+
+// Same statements as migrations/017_sr_messages.sql. Messages are never
+// edited or deleted. sr_message_reads.user_id is the reader: 'u<id>' for
+// client accounts, 'staff:<username>' for E-Tech staff (whose env and
+// Microsoft logins have no users row).
+const SR_MESSAGE_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS sr_messages (
+    id SERIAL PRIMARY KEY,
+    sr_id INTEGER NOT NULL REFERENCES service_requests(id) ON DELETE CASCADE,
+    author_user_id TEXT,
+    author_name TEXT NOT NULL,
+    author_side TEXT NOT NULL CHECK (author_side IN ('etech', 'client')),
+    body TEXT NOT NULL,
+    asks_client BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sr_messages_sr ON sr_messages (sr_id, id)`,
+  `CREATE TABLE IF NOT EXISTS sr_message_reads (
+    sr_id INTEGER NOT NULL REFERENCES service_requests(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL DEFAULT 0,
+    last_read_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (sr_id, user_id)
+  )`,
 ];
 
 const EEST_DEVICE_SCHEMA = [
