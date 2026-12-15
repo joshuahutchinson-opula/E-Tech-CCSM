@@ -207,6 +207,10 @@ pool.connect((err, client, release) => {
     runSchema(SR_MESSAGE_SCHEMA)
       .then(() => console.log('✅ SR message tables ready'))
       .catch(e => console.error('❌ Could not create SR message tables:', e.message));
+    // The client's answers to "Needs your attention" (also in migrations/018).
+    runSchema(CLIENT_ATTENTION_SCHEMA)
+      .then(() => console.log('✅ Client attention table ready'))
+      .catch(e => console.error('❌ Could not create the client attention table:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
     // missed monthly report and retries failed deliveries.
     // Password reset links (also in migrations/007).
@@ -1775,6 +1779,22 @@ const EEST_SENDERS = {
       assigned_to: sr.assigned_to, url: process.env.APP_URL || 'https://e-tech-cams.up.railway.app'
     });
   },
+  // A client's answer from "Needs your attention" (FEAT-006): a maintenance
+  // visit, site access or a renewal quote request.
+  async attention(ref) {
+    const a = (await pool.query('SELECT a.*, c.eest_client_id FROM client_attention_actions a JOIN clients c ON c.id = a.client_id WHERE a.id=$1', [ref])).rows[0];
+    if (!a || a.kind === 'maintenance') return;
+    const d = a.detail || {};
+    const user = { name: nameFromEmail(a.user_email || ''), email: a.user_email || '' };
+    if (a.kind === 'quote') {
+      await callEest('POST', '/renewals/quote-request', { cams_client_id: a.client_id, items: d.items || [], user });
+      return;
+    }
+    if (!a.eest_client_id) throw new EestCallError("The client isn't linked to EEST", true);
+    const base = `/client/${encodeURIComponent(a.eest_client_id)}`;
+    if (a.kind === 'visit') await callEest('POST', `${base}/visits/${encodeURIComponent(d.taskId)}/answer`, { answer: d.status === 'confirmed' ? 'confirm' : 'suggest', date: d.date, note: d.note, user });
+    else if (a.kind === 'access') await callEest('POST', `${base}/projects/${encodeURIComponent(d.projectId)}/site-access`, { answer: d.status === 'confirmed' ? 'confirm' : 'problem', note: d.note, user });
+  },
   // One SR chat message (FEAT-005), shown on the SR's EEST support task as a comment.
   async 'sr-message'(ref) {
     const m = (await pool.query('SELECT * FROM sr_messages WHERE id=$1', [ref])).rows[0];
@@ -2137,12 +2157,22 @@ async function portalProjects(req, fresh) {
     zones = req.user.zones || [];
   }
   const ids = new Set(projects.map(p => p.id));
+  const answers = await attentionAnswers(req.user.client_id);
   return {
     linked: true, available: true, projects,
     attention: (data.attention || []).filter(a => ids.has(a.projectId)),
     arrivals: (data.arrivals || []).filter(a => ids.has(a.projectId)),
-    visits: (data.visits || []).filter(v => !zones || zones.includes(v.site)),
+    visits: (data.visits || []).filter(v => !zones || zones.includes(v.site)).map(v => ({ ...v, answer: answers.get(`visit|${v.id}|${v.dueDate}`) || null })),
+    installs: (data.installs || []).filter(i => ids.has(i.projectId)).map(i => ({ ...i, answer: answers.get(`access|${i.projectId}|${i.startDate}`) || i.answer || null })),
   };
+}
+// The client's latest answer to each visit and site access item (FEAT-006).
+async function attentionAnswers(clientId) {
+  const m = new Map();
+  if (!clientId) return m;
+  const rows = (await pool.query(`SELECT kind, item_key, detail, created_at FROM client_attention_actions WHERE client_id=$1 AND kind IN ('visit','access') ORDER BY id`, [clientId])).rows;
+  for (const r of rows) m.set(`${r.kind}|${r.item_key}`, { status: r.detail.status, date: r.detail.date || null, at: r.created_at });
+  return m;
 }
 // The linked client, once the project is one this user can see (else answered).
 async function portalProjectFor(req, res) {
@@ -2226,11 +2256,202 @@ app.get('/api/client-portal/overview', authMiddleware, async (req, res) => {
     }
     const union = SERVICE_DUE_TABLES.map(t => `SELECT zone::text AS zone, next_service_due FROM ${t} WHERE client_id = $1 AND next_service_due IS NOT NULL`).join(' UNION ALL ');
     const due = filterByZoneAccess((await pool.query(`SELECT zone, next_service_due FROM (${union}) s ORDER BY next_service_due`, [clientId])).rows, req)[0];
+    const renewals = await attentionRenewals(req, items);
     res.json({
       client_name: client.name || '', sites: zones.length, first_name: nameFromEmail(req.user.email).split(' ')[0],
       expiring: { warranties: expiring.filter(i => i.label !== 'MSA expires').length, msas: expiring.filter(i => i.label === 'MSA expires').length, groups: [...groups.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 20) },
       next_service_due: due ? { date: exportDate(due.next_service_due), zone: due.zone || '' } : null,
+      // Needs your attention (FEAT-006): renewals to quote and overdue maintenance to book.
+      attention: {
+        can_quote: req.user.role === 'client_admin',
+        renewals: renewals.map(g => ({ key: g.key, type: g.type, label: g.label, site: g.site, date: g.date, count: g.open || g.count, quote_requested: g.open ? null : g.requested_at })),
+        overdue: (await attentionOverdue(req)).map(g => ({ site: g.site, count: g.count, devices: g.devices.slice(0, 5), requested: g.requested })),
+      },
     });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- Needs your attention: the client's actions (FEAT-006) ----
+// Each answer is recorded here (so the item clears straight away), logged in
+// the activity log and sent to EEST through the outbox (kind 'attention').
+// Client admins can act on every item; client users on visits, site access
+// and maintenance bookings at their own sites. Renewal quotes are for client
+// admins. Nothing here shows prices.
+const ATTENTION_RENEWAL_DAYS = 30;
+const QUOTE_REQUESTED_SHOWN_DAYS = 14;
+const attentionNote = v => (typeof v === 'string' ? v.replace(/\r\n?/g, '\n').trim().slice(0, 1000) : '');
+const isIsoDay = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v));
+function attentionDay(iso) {
+  const [y, m, dd] = String(iso).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, dd, 12)).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+async function recordAttention(req, kind, key, detail) {
+  const r = await pool.query(`INSERT INTO client_attention_actions (client_id, kind, item_key, detail, user_email) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+    [req.user.client_id, kind, key, JSON.stringify(detail), req.user.email]);
+  return r.rows[0].id;
+}
+async function emailSupportAbout(subject, heading, rows) {
+  const token = await getValidGraphToken();
+  if (!token) return console.error(`Cannot send "${subject}" — no Graph token available for the shared mailbox`);
+  await sendEmailNotification(ADMIN_EMAIL, subject, srClientEmailHtml(heading, rows), `Bearer ${token}`);
+}
+
+// Warranties and MSAs expiring within 30 days, grouped by type, site and
+// date. A group is shown while any of its items hasn't had a quote
+// requested, then as "Quote requested" for 14 days.
+async function attentionRenewals(req, items) {
+  const clientId = req.user.client_id;
+  const soon = filterByZoneAccess(items.filter(i => i.client_id === clientId && i.days_left >= 0 && i.days_left <= ATTENTION_RENEWAL_DAYS).map(i => ({ ...i, zone: i.site })), req);
+  const asked = new Map();
+  for (const r of (await pool.query(`SELECT detail, created_at FROM client_attention_actions WHERE client_id=$1 AND kind='quote'`, [clientId])).rows) {
+    for (const it of (r.detail.items || [])) {
+      const k = `${it.key}|${it.expiry_date}`;
+      if (!asked.has(k) || asked.get(k) < r.created_at) asked.set(k, r.created_at);
+    }
+  }
+  const groups = new Map();
+  for (const i of soon) {
+    const key = [i.type, i.label, i.site || '', i.expiry_date].join('|');
+    if (!groups.has(key)) groups.set(key, { key, type: i.type, label: i.label, site: i.site || '', date: i.expiry_date, count: 0, open: 0, items: [], requested_at: null });
+    const g = groups.get(key);
+    const item = { key: `${i.asset_table}:${i.asset_id}:${i.kind}`, name: i.name, type: i.type, label: i.label, site: i.site || '', expiry_date: i.expiry_date };
+    const at = asked.get(`${item.key}|${item.expiry_date}`);
+    g.count++;
+    if (at) { if (!g.requested_at || at > g.requested_at) g.requested_at = at; } else { g.open++; g.items.push(item); }
+  }
+  const shownFrom = Date.now() - QUOTE_REQUESTED_SHOWN_DAYS * 86400000;
+  return [...groups.values()]
+    .filter(g => g.open > 0 || (g.requested_at && new Date(g.requested_at).getTime() > shownFrom))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Devices past their Next Service Due, by zone, for clients without a running
+// Maintenance SLA (under an SLA, E-Tech books the visits). A zone with an open
+// "Maintenance visit requested" SR shows as Visit requested.
+async function attentionOverdue(req) {
+  const clientId = req.user.client_id;
+  const today = jamaicaToday();
+  const c = (await pool.query(`SELECT (maintenance_sla AND (sla_end IS NULL OR sla_end >= $2::date)) AS sla FROM clients WHERE id=$1`, [clientId, today])).rows[0];
+  if (!c || c.sla) return [];
+  const union = SERVICE_DUE_TABLES.map(t => `SELECT zone::text AS zone, name::text AS name FROM ${t} WHERE client_id = $1 AND next_service_due < $2::date`).join(' UNION ALL ');
+  const rows = filterByZoneAccess((await pool.query(`SELECT zone, name FROM (${union}) s ORDER BY zone, name`, [clientId, today])).rows, req);
+  const open = new Map();
+  const asked = (await pool.query(
+    `SELECT a.item_key, a.created_at, s.sr_id, s.status FROM client_attention_actions a LEFT JOIN service_requests s ON s.id = (a.detail->>'sr')::int
+     WHERE a.client_id=$1 AND a.kind='maintenance' ORDER BY a.id`, [clientId])).rows;
+  for (const r of asked) if (r.sr_id && !['Resolved', 'Retracted'].includes(r.status)) open.set(r.item_key, { sr_id: r.sr_id, at: r.created_at });
+  const groups = new Map();
+  for (const r of rows) {
+    const site = r.zone || '';
+    if (!groups.has(site)) groups.set(site, { site, count: 0, devices: [], requested: open.get(site) || null });
+    const g = groups.get(site);
+    g.count++;
+    g.devices.push(r.name || 'Device');
+  }
+  return [...groups.values()];
+}
+
+// The visit or install this user can see, from the EEST projects list.
+async function attentionProjectsFor(req, res) {
+  const list = await portalProjects(req);
+  if (!list.linked) { res.status(404).json({ error: 'Not found' }); return null; }
+  if (!list.available) { res.status(503).json({ error: 'Project updates are unavailable right now' }); return null; }
+  return list;
+}
+
+// POST { answer: confirm|suggest, date (suggest), note } — a booked maintenance visit.
+app.post('/api/client-portal/visits/:taskId/answer', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const answer = req.body?.answer, note = attentionNote(req.body?.note), date = req.body?.date;
+  if (answer !== 'confirm' && answer !== 'suggest') return res.status(400).json({ error: 'answer must be confirm or suggest' });
+  if (answer === 'suggest' && (!isIsoDay(date) || date < jamaicaToday())) return res.status(400).json({ error: "Pick the date you'd like instead (today or later)" });
+  try {
+    const list = await attentionProjectsFor(req, res);
+    if (!list) return;
+    const v = list.visits.find(x => String(x.id) === String(req.params.taskId));
+    if (!v || !v.dueDate || v.dueDate < jamaicaToday()) return res.status(404).json({ error: 'Maintenance visit not found' });
+    if (v.answer && v.answer.status === 'confirmed') return res.status(409).json({ error: 'This visit is already confirmed' });
+    const status = answer === 'confirm' ? 'confirmed' : 'suggested';
+    const id = await recordAttention(req, 'visit', `${v.id}|${v.dueDate}`, { status, date: answer === 'suggest' ? date : null, note, taskId: v.id, site: v.site, dueDate: v.dueDate });
+    queueEest('attention', id);
+    const what = status === 'confirmed' ? `Maintenance visit at ${v.site} on ${attentionDay(v.dueDate)} confirmed` : `Maintenance visit at ${v.site} on ${attentionDay(v.dueDate)}: asked to move it to ${attentionDay(date)}`;
+    await logActivity(req.user.client_id, req.user.email, 'Updated', what + (note ? ` (${note.slice(0, 200)})` : ''));
+    res.json({ success: true, answer: { status, date: answer === 'suggest' ? date : null } });
+    emailSupportAbout(`[CAMS] ${status === 'confirmed' ? 'Visit confirmed' : 'New date requested'}: ${v.site} · ${attentionDay(v.dueDate)}`,
+      status === 'confirmed' ? 'Maintenance visit confirmed' : 'Client asked to move a maintenance visit',
+      [['Site', v.site], ['Booked for', attentionDay(v.dueDate)], ...(status === 'suggested' ? [['Suggested date', attentionDay(date)]] : []), ['Note', note], ['From', req.user.email]])
+      .catch(err => console.error('Visit answer email failed:', err.message));
+  } catch (err) { portalEestError(res, err); }
+});
+
+// POST { answer: confirm|problem, note } — site access for an installation starting within 7 days.
+app.post('/api/client-portal/projects/:id/site-access', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const answer = req.body?.answer, note = attentionNote(req.body?.note);
+  if (answer !== 'confirm' && answer !== 'problem') return res.status(400).json({ error: 'answer must be confirm or problem' });
+  if (answer === 'problem' && !note) return res.status(400).json({ error: 'Tell us what the problem is' });
+  try {
+    const list = await attentionProjectsFor(req, res);
+    if (!list) return;
+    const inst = list.installs.find(x => String(x.projectId) === String(req.params.id));
+    if (!inst) return res.status(404).json({ error: 'Installation not found' });
+    if (inst.answer) return res.status(409).json({ error: 'You have already answered this' });
+    const status = answer === 'confirm' ? 'confirmed' : 'problem';
+    const id = await recordAttention(req, 'access', `${inst.projectId}|${inst.startDate}`, { status, note, projectId: inst.projectId, projectName: inst.projectName, site: inst.site, startDate: inst.startDate });
+    queueEest('attention', id);
+    await logActivity(req.user.client_id, req.user.email, 'Updated', `Site access for the installation at ${inst.site || inst.projectName} starting ${attentionDay(inst.startDate)}: ${status === 'confirmed' ? 'confirmed' : 'problem reported'}` + (note ? ` (${note.slice(0, 200)})` : ''));
+    res.json({ success: true, answer: { status } });
+  } catch (err) { portalEestError(res, err); }
+});
+
+// POST { key } — ask for a quote on an expiring group (client admins).
+app.post('/api/client-portal/renewals/quote', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (req.user.role !== 'client_admin') return res.status(403).json({ error: 'Only client admins can request quotes' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const { items } = await loadExpiryItems(jamaicaToday());
+    const g = (await attentionRenewals(req, items)).find(x => x.key === String(req.body?.key || ''));
+    if (!g) return res.status(404).json({ error: 'Nothing expiring to quote for' });
+    if (!g.open) return res.status(409).json({ error: 'A quote has already been requested' });
+    const id = await recordAttention(req, 'quote', g.key, { items: g.items, type: g.type, label: g.label, site: g.site, date: g.date });
+    queueEest('attention', id);
+    const what = `${g.items.length} ${g.label === 'MSA expires' ? (g.items.length === 1 ? 'MSA' : 'MSAs') : `${String(g.type || 'device').toLowerCase()} ${g.items.length === 1 ? 'warranty' : 'warranties'}`}${g.site ? ` at ${g.site}` : ''} expiring ${attentionDay(g.date)}`;
+    await logActivity(req.user.client_id, req.user.email, 'Updated', `Renewal quote requested: ${what}`);
+    res.json({ success: true });
+    const client = (await pool.query('SELECT name FROM clients WHERE id=$1', [req.user.client_id])).rows[0] || {};
+    emailSupportAbout(`[CAMS] Renewal quote requested: ${client.name || ''} · ${what}`, 'Client requested a renewal quote',
+      [['Client', client.name], ['Expiring', what], ['Items', g.items.map(i => i.name).join(', ')], ['From', req.user.email]])
+      .catch(err => console.error('Quote request email failed:', err.message));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST { site } — book a visit for a zone's overdue devices (clients without
+// a Maintenance SLA): a "Maintenance visit requested" SR listing them.
+app.post('/api/client-portal/maintenance/book', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const g = (await attentionOverdue(req)).find(x => x.site === String(req.body?.site ?? ''));
+    if (!g) return res.status(404).json({ error: 'No overdue devices there' });
+    if (g.requested) return res.status(409).json({ error: `A visit is already requested (${g.requested.sr_id})` });
+    const client = (await pool.query('SELECT id, name FROM clients WHERE id=$1', [req.user.client_id])).rows[0];
+    const srId = await newSrId();
+    const site = g.site || 'Unassigned';
+    const body = `Requested from the CAMS client dashboard by ${req.user.email}.\n\n${g.count} device${g.count === 1 ? ' is' : 's are'} past the Next Service Due date at ${site}:\n` + g.devices.map(n => `• ${n}`).join('\n');
+    const sr = (await pool.query(
+      `INSERT INTO service_requests (client_id,sr_id,subject,client,site,category,priority,assigned_to,body,received,created_by,related_hardware) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+      [client.id, srId, 'Maintenance visit requested', client.name, g.site, 'Other', 'Medium', 'Unassigned', body, jamaicaToday(), req.user.email, '[]'])).rows[0];
+    await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [sr.id, new Date().toLocaleTimeString(), `Created by ${req.user.email} (Book a visit)`]);
+    await recordAttention(req, 'maintenance', g.site, { sr: sr.id, count: g.count });
+    await logActivity(client.id, req.user.email, 'Created', `SR ${srId} created: maintenance visit requested for ${site} (${g.count} overdue device${g.count === 1 ? '' : 's'})`);
+    notifyEest(sr);
+    res.json({ success: true, sr_id: srId });
+    emailSupportAbout(`[CAMS] New SR: ${srId} — Maintenance visit requested`, `Maintenance visit requested: ${srId}`,
+      [['Client', client.name], ['Site', site], ['Overdue devices', String(g.count)], ['Devices', g.devices.join(', ')], ['From', req.user.email]])
+      .catch(err => console.error('Maintenance booking email failed:', err.message));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4272,6 +4493,24 @@ const CLIENT_SLA_SCHEMA = [
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_start DATE`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_end DATE`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_interval_months INTEGER NOT NULL DEFAULT 3`,
+];
+
+// Same statements as migrations/018_client_attention.sql. One row per answer a
+// client gave on their dashboard's "Needs your attention" (FEAT-006): kind
+// visit (item_key "<EEST task id>|<visit date>"), access ("<EEST project
+// id>|<start date>"), quote (the expiry group; detail.items lists the items)
+// or maintenance (the zone; detail.sr is the service request it created).
+const CLIENT_ATTENTION_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS client_attention_actions (
+    id SERIAL PRIMARY KEY,
+    client_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('visit', 'access', 'quote', 'maintenance')),
+    item_key TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}',
+    user_email TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_client_attention_actions ON client_attention_actions (client_id, kind, item_key)`,
 ];
 
 // Same statements as migrations/017_sr_messages.sql. Messages are never
