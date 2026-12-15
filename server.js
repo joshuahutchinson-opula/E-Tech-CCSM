@@ -198,7 +198,9 @@ pool.connect((err, client, release) => {
     runSchema(EEST_LINK_SCHEMA)
       .then(() => { console.log('✅ EEST link columns ready'); return runSchema(EEST_DEVICE_SCHEMA); })
       // Commissioned devices from EEST (also in migrations/015).
-      .then(() => { console.log('✅ EEST device columns ready'); return Promise.all([queueServiceDueIfNeeded(), queueRenewalsIfNeeded()]); })
+      .then(() => { console.log('✅ EEST device columns ready'); return runSchema(CLIENT_SLA_SCHEMA); })
+      // Maintenance SLA from EEST (also in migrations/016).
+      .then(() => { console.log('✅ Client SLA columns ready'); return Promise.all([queueServiceDueIfNeeded(), queueRenewalsIfNeeded()]); })
       .then(() => runEestOutbox())
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
     // Stored monthly reports (also in migrations/006). Once ready, sends a
@@ -835,6 +837,10 @@ function importServiceDue(row) {
   return row.next_service_due ? parseExpiryDate(row.next_service_due) : null;
 }
 const SERVICE_DUE_DEFAULT_SQL = "(CURRENT_DATE + INTERVAL '3 months')::date";
+// Months between maintenance visits for a client (EEST-015): its SLA's
+// interval while the SLA runs (no end date, or not yet past it), else 3.
+const slaMonthsSql = clientExpr => `COALESCE((SELECT CASE WHEN c.maintenance_sla AND (c.sla_end IS NULL OR c.sla_end >= CURRENT_DATE) THEN c.sla_interval_months END FROM clients c WHERE c.id = ${clientExpr}), 3)`;
+const serviceDueDefaultSql = clientExpr => `(CURRENT_DATE + make_interval(months => ${slaMonthsSql(clientExpr)}))::date`;
 
 app.put('/api/cameras/:id', authMiddleware, blockAssetEdit, readNextServiceDue, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
@@ -908,7 +914,7 @@ app.post('/api/import/cameras', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(cameras, res);
     if (!clientIds) return;
     for (const [idx, cam] of cameras.entries()) {
-      await pool.query(`INSERT INTO cameras (client_id,name,zone,status,comments,model,manufacturer,resolution,archiver,ip_address,mac_address,warranty,date_cleaned,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO cameras (client_id,name,zone,status,comments,model,manufacturer,resolution,archiver,ip_address,mac_address,warranty,date_cleaned,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx],cam.name||'',cam.zone||'',cam.status||'Working',cam.comments||'',cam.model||'',cam.manufacturer||'',cam.resolution||'',cam.archiver||'',cam.ip_address||'',formatMac(cam.mac_address)||'',cam.warranty||null,cam.date_cleaned||null,importServiceDue(cam)]);
       imported++;
     }
@@ -927,7 +933,7 @@ app.post('/api/import/doors', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(doors, res);
     if (!clientIds) return;
     for (const [idx, door] of doors.entries()) {
-      await pool.query(`INSERT INTO doors (client_id,name,zone,status,tech,reader,lock_type,ip_address,controller_type,door_swing,access_type,anti_passback,install_date,controller_warranty_expiry,reader_warranty_expiry,lock_warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO doors (client_id,name,zone,status,tech,reader,lock_type,ip_address,controller_type,door_swing,access_type,anti_passback,install_date,controller_warranty_expiry,reader_warranty_expiry,lock_warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx], door.name||'', door.zone||door.site||'', door.status||'Online', door.tech||'', door.reader||'', door.lock_type||'', door.ip_address||'', door.controller_type||'', door.door_swing||'', door.access_type||'', door.anti_passback||'', door.install_date||null,
           // An old-style warranty_expiry column fills any part not given.
           door.controller_warranty_expiry||door.warranty_expiry||null, door.reader_warranty_expiry||door.warranty_expiry||null, door.lock_warranty_expiry||door.warranty_expiry||null, door.comments||'',importServiceDue(door)]);
@@ -948,7 +954,7 @@ app.post('/api/import/servers', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(servers, res);
     if (!clientIds) return;
     for (const [idx, srv] of servers.entries()) {
-      await pool.query(`INSERT INTO servers (client_id,name,zone,status,make,model,capacity,used,health,apps,serial,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO servers (client_id,name,zone,status,make,model,capacity,used,health,apps,serial,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx],srv.name||srv.serial||'',srv.zone||srv.location||'',srv.status||'Online',srv.make||'',srv.model||'',srv.capacity||'',srv.used||'',srv.health||'',srv.apps||'',srv.serial||'',srv.warranty_expiry||null,srv.comments||'',importServiceDue(srv)]);
       imported++;
     }
@@ -967,7 +973,7 @@ app.post('/api/import/switches', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(switches, res);
     if (!clientIds) return;
     for (const [idx, sw] of switches.entries()) {
-      await pool.query(`INSERT INTO switches (client_id,name,zone,status,model,firmware,ip_address,mac_address,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO switches (client_id,name,zone,status,model,firmware,ip_address,mac_address,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx],sw.name||'',sw.zone||sw.location||'',sw.status||'Online',sw.model||'',sw.firmware||'',sw.ip_address||'',formatMac(sw.mac)||'',sw.warranty_expiry||null,sw.comments||'',importServiceDue(sw)]);
       imported++;
     }
@@ -1005,7 +1011,7 @@ app.post('/api/import/stations', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(stations, res);
     if (!clientIds) return;
     for (const [idx, s] of stations.entries()) {
-      await pool.query(`INSERT INTO stations (client_id,name,zone,status,make,model,apps,ip_address,install_date,warranty_expiry,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO stations (client_id,name,zone,status,make,model,apps,ip_address,install_date,warranty_expiry,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx], s.name||'', s.zone||'', s.status||'Online', s.make||'', s.model||'', s.apps||'', s.ip_address||'', s.install_date||null, s.warranty_expiry||null,importServiceDue(s)]);
       imported++;
     }
@@ -1024,7 +1030,7 @@ app.post('/api/import/monitors', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(monitors, res);
     if (!clientIds) return;
     for (const [idx, m] of monitors.entries()) {
-      await pool.query(`INSERT INTO monitors (client_id,name,zone,status,make,model,size,install_date,warranty_expiry,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO monitors (client_id,name,zone,status,make,model,size,install_date,warranty_expiry,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx], m.name||'', m.zone||'', m.status||'Online', m.make||'', m.model||'', m.size||'', m.install_date||null, m.warranty_expiry||null,importServiceDue(m)]);
       imported++;
     }
@@ -1043,7 +1049,7 @@ app.post('/api/import/intrusion', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(points, res);
     if (!clientIds) return;
     for (const [idx, i] of points.entries()) {
-      await pool.query(`INSERT INTO intrusion (client_id,name,zone,status,module,sensor_type,ip_address,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO intrusion (client_id,name,zone,status,module,sensor_type,ip_address,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx], i.name||'', i.zone||'', i.status||'Online', i.module||'', i.sensor_type||'', i.ip_address||'', i.warranty_expiry||null, i.comments||'',importServiceDue(i)]);
       imported++;
     }
@@ -1062,7 +1068,7 @@ app.post('/api/import/storage', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(devices, res);
     if (!clientIds) return;
     for (const [idx, s] of devices.entries()) {
-      await pool.query(`INSERT INTO storage (client_id,name,zone,status,type,make,model,capacity,used,serial,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE($13::date, ${SERVICE_DUE_DEFAULT_SQL}))`,
+      await pool.query(`INSERT INTO storage (client_id,name,zone,status,type,make,model,capacity,used,serial,warranty_expiry,comments,next_service_due) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE($13::date, ${serviceDueDefaultSql('$1')}))`,
         [clientIds[idx], s.name||'', s.zone||'', s.status||'Online', s.type||'', s.make||'', s.model||'', s.capacity||'', s.used||'', s.serial||'', s.warranty_expiry||null, s.comments||'',importServiceDue(s)]);
       imported++;
     }
@@ -1548,7 +1554,21 @@ app.get('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// POST { name, eest_client_id } — a client created in EEST. Returns the CAMS
+// The SLA fields EEST sends with a client (EEST-015): maintenance_sla,
+// sla_start, sla_end (YYYY-MM-DD or null) and sla_interval_months (1-12).
+// Only the fields present are changed. Read-only in CAMS.
+async function saveEestSla(db, clientId, body) {
+  const has = k => Object.prototype.hasOwnProperty.call(body || {}, k);
+  if (!['maintenance_sla', 'sla_start', 'sla_end', 'sla_interval_months'].some(has)) return;
+  const day = v => (v ? parseExpiryDate(v) : null);
+  const months = Number(body.sla_interval_months);
+  await db.query(`UPDATE clients SET maintenance_sla = CASE WHEN $2 THEN $3 ELSE maintenance_sla END, sla_start = CASE WHEN $4 THEN $5::date ELSE sla_start END,
+    sla_end = CASE WHEN $6 THEN $7::date ELSE sla_end END, sla_interval_months = CASE WHEN $8 THEN $9 ELSE sla_interval_months END WHERE id = $1`,
+    [clientId, has('maintenance_sla'), body.maintenance_sla === true, has('sla_start'), day(body.sla_start), has('sla_end'), day(body.sla_end),
+     has('sla_interval_months') && Number.isInteger(months) && months >= 1 && months <= 12, Number.isInteger(months) && months >= 1 && months <= 12 ? months : 3]);
+}
+
+// POST { name, eest_client_id, maintenance_sla?, sla_* } — a client created in EEST. Returns the CAMS
 // client it's linked to; 409 (needs_match) when CAMS already has a client by
 // that name, for an admin to match in EEST.
 app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
@@ -1558,17 +1578,19 @@ app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   if (!name || !eestId) return res.status(400).json({ error: 'name and eest_client_id are required' });
   try {
     const linked = (await pool.query('SELECT id, name FROM clients WHERE eest_client_id=$1', [eestId])).rows[0];
-    if (linked) return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId });
+    if (linked) { await saveEestSla(pool, linked.id, req.body); return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId }); }
     const same = (await pool.query('SELECT id, eest_client_id FROM clients WHERE LOWER(TRIM(name))=LOWER($1) LIMIT 1', [name])).rows[0];
     if (same) return res.status(409).json({ error: `CAMS already has a client called ${name}. Match it in EEST (Clients › CAMS).`, needs_match: true, cams_client_id: same.id });
     const created = (await pool.query('INSERT INTO clients (name, eest_client_id) VALUES ($1, $2) RETURNING id, name', [name, eestId])).rows[0];
+    await saveEestSla(pool, created.id, req.body);
     await logActivity(created.id, req.user.username, 'Created', 'Client ' + name + ' added');
     res.json({ id: created.id, name: created.name, eest_client_id: eestId });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// PUT { name?, eest_client_id? } — EEST renames the client (it owns the name),
-// or links / unlinks it (eest_client_id null) after an admin's match.
+// PUT { name?, eest_client_id?, maintenance_sla?, sla_*? } — EEST renames the
+// client (it owns the name), sets its SLA, or links / unlinks it
+// (eest_client_id null) after an admin's match.
 app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const id = Number(req.params.id);
@@ -1592,6 +1614,7 @@ app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
       await db.query('UPDATE service_requests SET client=$1 WHERE client=$2', [newName, cur.name]);
     }
     if (eestId !== undefined) await db.query('UPDATE clients SET eest_client_id=$1 WHERE id=$2', [eestId, id]);
+    await saveEestSla(db, id, req.body);
     await db.query('COMMIT');
     if (renaming) await logActivity(id, req.user.username, 'Updated', `Client ${cur.name} renamed to ${newName}`);
     if (eestId !== undefined && eestId !== (cur.eest_client_id || null)) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} ${eestId ? 'linked to' : 'unlinked from'} its EEST client`);
@@ -1872,9 +1895,11 @@ async function upsertEestDevice(d, who) {
     for (const [c, v] of Object.entries(values)) { if (v === '') continue; insertCols.push(c); params.push(c === 'client_id' ? clientId : v); }
     let sql = `INSERT INTO ${type} (${insertCols.join(',')}) VALUES (${insertCols.map((_, i) => '$' + (i + 1)).join(',')}`;
     if (type !== 'software') {
-      // Next Service Due = install date + 3 months (today + 3 months without one).
-      insertCols.push('next_service_due'); params.push(installedOn);
-      sql = `INSERT INTO ${type} (${insertCols.join(',')}) VALUES (${insertCols.slice(0, -1).map((_, i) => '$' + (i + 1)).join(',')}, COALESCE(($${params.length}::date + INTERVAL '3 months')::date, ${SERVICE_DUE_DEFAULT_SQL})`;
+      // Next Service Due = install date + the client's maintenance interval
+      // (3 months, or its SLA's); from today without an install date.
+      insertCols.push('next_service_due'); params.push(installedOn, clientId);
+      const months = slaMonthsSql(`$${params.length}::int`);
+      sql = `INSERT INTO ${type} (${insertCols.join(',')}) VALUES (${insertCols.slice(0, -1).map((_, i) => '$' + (i + 1)).join(',')}, (COALESCE($${params.length - 1}::date, CURRENT_DATE) + make_interval(months => ${months}))::date`;
     }
     assetId = (await pool.query(sql + ') RETURNING id', params)).rows[0].id;
     created = true;
@@ -2030,7 +2055,8 @@ async function queueRenewalsIfNeeded() {
 setInterval(queueRenewalsIfNeeded, 60 * 60 * 1000);
 
 // POST { items: [{ type, id }], task_id, by } — devices ticked off on an EEST
-// maintenance visit: Next Service Due = today + 3 months.
+// maintenance visit: Next Service Due = today + the client's maintenance
+// interval (3 months, or its SLA's).
 app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const items = Array.isArray(req.body.items) ? req.body.items.slice(0, 500) : [];
@@ -2041,7 +2067,7 @@ app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) =>
     let updated = 0, missing = 0;
     for (const it of items) {
       if (!EEST_ZONE_TABLES.includes(it && it.type) || !/^\d+$/.test(String(it.id))) { missing++; continue; }
-      const r = await pool.query(`UPDATE ${it.type} SET next_service_due = ($1::date + INTERVAL '3 months')::date, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING name, client_id`, [jamaicaToday(), it.id]);
+      const r = await pool.query(`UPDATE ${it.type} SET next_service_due = ($1::date + make_interval(months => ${slaMonthsSql(`${it.type}.client_id`)}))::date, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING name, client_id`, [jamaicaToday(), it.id]);
       if (!r.rowCount) { missing++; continue; }
       updated++;
       await logActivity(r.rows[0].client_id, req.user.username, 'Updated', `${r.rows[0].name}: Serviced (EEST task ${taskId}) by ${by}`);
@@ -2831,7 +2857,9 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   if (!dbConnected) return res.json([]);
   try {
-    const result = await pool.query('SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours FROM clients');
+    const result = await pool.query(`SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,maintenance_sla,
+      to_char(sla_start,'YYYY-MM-DD') AS sla_start, to_char(sla_end,'YYYY-MM-DD') AS sla_end, sla_interval_months,
+      ${slaMonthsSql('clients.id')} AS service_interval_months FROM clients`);
     res.json(result.rows);
   } catch (err) { res.json([]); }
 });
@@ -4092,6 +4120,15 @@ const EEST_LINK_SCHEMA = [
 // Same statements as migrations/015_eest_devices.sql. Every asset table gets
 // eest_device_id (the EEST install device it came from, unique), and
 // eest_asset_sources keeps where each came from and what EEST sent last.
+// Maintenance SLA, set in EEST (EEST-015) and shown read-only here. Same
+// statements as migrations/016_client_sla.sql.
+const CLIENT_SLA_SCHEMA = [
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS maintenance_sla BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_start DATE`,
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_end DATE`,
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_interval_months INTEGER NOT NULL DEFAULT 3`,
+];
+
 const EEST_DEVICE_SCHEMA = [
   ...['cameras', 'doors', 'servers', 'switches', 'software', 'storage', 'intrusion', 'stations', 'monitors'].flatMap(t => [
     `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS eest_device_id TEXT`,
