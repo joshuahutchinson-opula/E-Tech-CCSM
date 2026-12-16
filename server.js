@@ -1707,7 +1707,7 @@ const sha256Buf = s => crypto.createHash('sha256').update(String(s)).digest();
 // whatever the lengths.
 function checkEestKey(req, res) {
   const key = eestKey();
-  if (!key) { res.status(503).json({ error: "The EEST integration isn't configured" }); return false; }
+  if (!key) { res.status(503).json({ error: "The Operations Center integration isn't configured" }); return false; }
   if (!crypto.timingSafeEqual(sha256Buf(req.get('x-integration-key') || ''), sha256Buf(key))) { res.status(401).json({ error: 'Invalid integration key' }); return false; }
   return true;
 }
@@ -1716,7 +1716,7 @@ function eestActor(req) {
   let who = '';
   try { who = decodeURIComponent(req.get('x-acting-user') || ''); } catch (e) { who = ''; }
   who = who.replace(/[\r\n]/g, ' ').trim().slice(0, 80);
-  return (who || 'EEST') + ' (via EEST)';
+  return (who || 'Operations Center') + ' (via Operations Center)';
 }
 // EEST acts as a CAMS admin on these routes only.
 function eestIntegrationUser(req) { return { username: eestActor(req), role: 'admin', via: 'EEST' }; }
@@ -1727,7 +1727,7 @@ function opsCenterUser(req) {
   let who = '';
   try { who = decodeURIComponent(req.get('x-acting-user') || ''); } catch (e) { who = ''; }
   who = who.replace(/[\r\n]/g, ' ').trim().slice(0, 80);
-  return { username: (who || 'EEST') + ' (via Operations Center)', role: 'admin', via: 'EEST' };
+  return { username: (who || 'Operations Center') + ' (via Operations Center)', role: 'admin', via: 'EEST' };
 }
 function eestAuth(req, res, next) {
   if (!checkEestKey(req, res)) return;
@@ -1826,7 +1826,7 @@ app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
     const linked = (await pool.query('SELECT id, name FROM clients WHERE eest_client_id=$1', [eestId])).rows[0];
     if (linked) { if (fullName) await pool.query('UPDATE clients SET full_name=$1 WHERE id=$2', [fullName, linked.id]); await saveEestSla(pool, linked.id, req.body); await applyEestLogos(pool, linked.id, req.body.logos); return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId }); }
     const same = (await pool.query('SELECT id, eest_client_id FROM clients WHERE LOWER(TRIM(name))=LOWER($1) LIMIT 1', [name])).rows[0];
-    if (same) return res.status(409).json({ error: `CAMS already has a client called ${name}. Match it in EEST (Clients › CAMS).`, needs_match: true, cams_client_id: same.id });
+    if (same) return res.status(409).json({ error: `CAMS already has a client called ${name}. Match it in Operations Center (Clients › CAMS).`, needs_match: true, cams_client_id: same.id });
     const created = (await pool.query('INSERT INTO clients (name, eest_client_id, full_name) VALUES ($1, $2, $3) RETURNING id, name', [name, eestId, fullName])).rows[0];
     await saveEestSla(pool, created.id, req.body);
     await applyEestLogos(pool, created.id, req.body.logos);
@@ -1867,9 +1867,9 @@ app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
     await saveEestSla(db, id, req.body);
     const logosApplied = await applyEestLogos(db, id, req.body.logos);
     await db.query('COMMIT');
-    if (logosApplied) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} logos updated from EEST`);
+    if (logosApplied) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} logos updated from Operations Center`);
     if (renaming) await logActivity(id, req.user.username, 'Updated', `Client ${cur.name} renamed to ${newName}`);
-    if (eestId !== undefined && eestId !== (cur.eest_client_id || null)) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} ${eestId ? 'linked to' : 'unlinked from'} its EEST client`);
+    if (eestId !== undefined && eestId !== (cur.eest_client_id || null)) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} ${eestId ? 'linked to' : 'unlinked from'} its Operations Center client`);
     // Newly linked: its logos go to EEST (EEST keeps its own if they're newer).
     if (eestId && eestId !== (cur.eest_client_id || null)) queueEest('client-logos', id);
     res.json({ id, name: renaming ? newName : cur.name, eest_client_id: eestId !== undefined ? eestId : cur.eest_client_id || null });
@@ -1911,10 +1911,10 @@ app.post('/api/integrations/eest/zones', eestAuth, async (req, res) => {
     const same = (await pool.query('SELECT id, eest_site_id FROM zones WHERE client_id=$1 AND LOWER(TRIM(name))=LOWER($2) LIMIT 1', [clientId, name])).rows[0];
     if (same && !same.eest_site_id) {
       await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2', [siteId, same.id]);
-      await logActivity(clientId, req.user.username, 'Updated', `Zone ${name} linked to its EEST site`);
+      await logActivity(clientId, req.user.username, 'Updated', `Zone ${name} linked to its Operations Center site`);
       return res.json({ id: same.id, client_id: clientId, name, eest_site_id: siteId });
     }
-    if (same) return res.status(409).json({ error: `Zone ${name} is already linked to another EEST site` });
+    if (same) return res.status(409).json({ error: `Zone ${name} is already linked to another Operations Center site` });
     const created = (await pool.query('INSERT INTO zones (client_id, name, eest_site_id) VALUES ($1, $2, $3) RETURNING id', [clientId, name, siteId])).rows[0];
     await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
     res.json({ id: created.id, client_id: clientId, name, eest_site_id: siteId });
@@ -1930,7 +1930,7 @@ app.put('/api/integrations/eest/zones/:id', eestAuth, async (req, res) => {
     if (!zone) return res.status(404).json({ error: 'Zone not found' });
     if (siteId) await pool.query('UPDATE zones SET eest_site_id=NULL WHERE eest_site_id=$1 AND id<>$2', [siteId, zone.id]);
     await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2', [siteId, zone.id]);
-    await logActivity(zone.client_id, req.user.username, 'Updated', `Zone ${zone.name} ${siteId ? 'linked to' : 'unlinked from'} its EEST site`);
+    await logActivity(zone.client_id, req.user.username, 'Updated', `Zone ${zone.name} ${siteId ? 'linked to' : 'unlinked from'} its Operations Center site`);
     res.json({ id: zone.id, client_id: zone.client_id, name: zone.name, eest_site_id: siteId });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1988,11 +1988,11 @@ async function callEest(method, p, body) {
       method, headers: { 'Content-Type': 'application/json', 'X-Integration-Key': eestKey() },
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
     });
-  } catch (err) { throw new EestCallError(`Couldn't reach EEST (${err.message})`, false); }
+  } catch (err) { throw new EestCallError(`Couldn't reach Operations Center (${err.message})`, false); }
   let data = {};
   try { data = await r.json(); } catch (e) { data = {}; }
   // 4xx other than 401/408/429 won't fix themselves by retrying.
-  if (!r.ok) throw new EestCallError((data && data.error) || `EEST returned ${r.status}`, r.status >= 400 && r.status < 500 && ![401, 408, 429].includes(r.status));
+  if (!r.ok) throw new EestCallError((data && data.error) || `Operations Center returned ${r.status}`, r.status >= 400 && r.status < 500 && ![401, 408, 429].includes(r.status));
   return data;
 }
 
@@ -2018,17 +2018,17 @@ const EEST_SENDERS = {
     const r = await callEest('POST', '/clients', { cams_client_id: c.id, name: c.name });
     if (r && r.eest_client_id) {
       await pool.query('UPDATE clients SET eest_client_id=$1 WHERE id=$2 AND eest_client_id IS NULL', [r.eest_client_id, c.id]);
-      await logActivity(c.id, 'CAMS', 'Updated', `Client ${c.name} sent to EEST and linked`);
+      await logActivity(c.id, 'CAMS', 'Updated', `Client ${c.name} sent to Operations Center and linked`);
     }
   },
   async zone(ref) {
     const z = (await pool.query('SELECT z.id, z.name, z.eest_site_id, z.client_id, c.eest_client_id FROM zones z JOIN clients c ON c.id = z.client_id WHERE z.id=$1', [ref])).rows[0];
     if (!z || z.eest_site_id) return;
-    if (!z.eest_client_id) throw new EestCallError("Its client isn't linked to EEST yet", false);
+    if (!z.eest_client_id) throw new EestCallError("Its client isn't linked to Operations Center yet", false);
     const r = await callEest('POST', '/sites', { cams_client_id: z.client_id, cams_zone_id: z.id, name: z.name });
     if (r && r.eest_site_id) {
       await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2 AND eest_site_id IS NULL', [r.eest_site_id, z.id]);
-      await logActivity(z.client_id, 'CAMS', 'Updated', `Zone ${z.name} sent to EEST and linked`);
+      await logActivity(z.client_id, 'CAMS', 'Updated', `Zone ${z.name} sent to Operations Center and linked`);
     }
   },
   async sr(ref) {
@@ -2051,7 +2051,7 @@ const EEST_SENDERS = {
       await callEest('POST', '/renewals/quote-request', { cams_client_id: a.client_id, items: d.items || [], user });
       return;
     }
-    if (!a.eest_client_id) throw new EestCallError("The client isn't linked to EEST", true);
+    if (!a.eest_client_id) throw new EestCallError("The client isn't linked to Operations Center", true);
     const base = `/client/${encodeURIComponent(a.eest_client_id)}`;
     if (a.kind === 'visit') await callEest('POST', `${base}/visits/${encodeURIComponent(d.taskId)}/answer`, { answer: d.status === 'confirmed' ? 'confirm' : 'suggest', date: d.date, note: d.note, user });
     else if (a.kind === 'access') await callEest('POST', `${base}/projects/${encodeURIComponent(d.projectId)}/site-access`, { answer: d.status === 'confirmed' ? 'confirm' : 'problem', note: d.note, user });
@@ -2122,7 +2122,7 @@ app.post('/api/eest-link/retry', authMiddleware, async (req, res) => {
     await pool.query(`DELETE FROM eest_outbox f WHERE f.status = 'failed' AND (f.id < (SELECT MAX(id) FROM eest_outbox g WHERE g.kind = f.kind AND g.ref = f.ref AND g.status = 'failed')
       OR EXISTS (SELECT 1 FROM eest_outbox p WHERE p.kind = f.kind AND p.ref = f.ref AND p.status = 'pending'))`);
     const r = await pool.query(`UPDATE eest_outbox SET status = 'pending', attempts = 0, next_try_at = CURRENT_TIMESTAMP WHERE status IN ('failed', 'pending')`);
-    await logActivity(1, req.user.username, 'Updated', 'EEST link: retried ' + r.rowCount + ' waiting item' + (r.rowCount === 1 ? '' : 's'));
+    await logActivity(1, req.user.username, 'Updated', 'Operations Center link: retried ' + r.rowCount + ' waiting item' + (r.rowCount === 1 ? '' : 's'));
     runEestOutbox();
     res.json({ retried: r.rowCount });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2238,8 +2238,8 @@ async function upsertEestDevice(d, who) {
       String(src.project_name || '').slice(0, 200) || null, /^https?:\/\//.test(String(src.project_url || '')) ? String(src.project_url).slice(0, 500) : null,
       eestValue('serial', src.serial) || null, eestValue('firmware', src.firmware) || null, JSON.stringify(lastSent)]);
   const label = `${EEST_ASSET_LABEL[type]} ${values.name || (existing && existing.name) || ''}`.trim();
-  if (created) await logActivity(clientId, who, 'Created', `${label} added from EEST${src.project_name ? ' project ' + src.project_name : ''}`);
-  else if (changed.length) await logActivity(clientId, who, 'Updated', `${label} updated from EEST: ${changed.map(c => c === 'login_password' ? 'login password' : c.replace(/_/g, ' ')).join(', ')}`);
+  if (created) await logActivity(clientId, who, 'Created', `${label} added from Operations Center${src.project_name ? ' project ' + src.project_name : ''}`);
+  else if (changed.length) await logActivity(clientId, who, 'Updated', `${label} updated from Operations Center: ${changed.map(c => c === 'login_password' ? 'login password' : c.replace(/_/g, ' ')).join(', ')}`);
   return { eest_device_id: eestId, type, id: assetId, created, changed };
 }
 
@@ -2326,8 +2326,8 @@ async function upsertEestDoorPart(d, eestId, clientId, who) {
       [String(doorId), eestId, String(src.installed_by || '').slice(0, 120) || null, installedOn, src.project_id ? String(src.project_id) : null,
         String(src.project_name || '').slice(0, 200) || null, /^https?:\/\//.test(String(src.project_url || '')) ? String(src.project_url).slice(0, 500) : null, JSON.stringify(lastSent)]);
     const label = `Door ${doorName}`;
-    if (created) await logActivity(clientId, who, 'Created', `${label} added from EEST (${part})${src.project_name ? ' project ' + src.project_name : ''}`);
-    else if (changed.length) await logActivity(clientId, who, 'Updated', `${label} updated from EEST (${part}): ${changed.map(c => c.replace(/_/g, ' ')).join(', ')}`);
+    if (created) await logActivity(clientId, who, 'Created', `${label} added from Operations Center (${part})${src.project_name ? ' project ' + src.project_name : ''}`);
+    else if (changed.length) await logActivity(clientId, who, 'Updated', `${label} updated from Operations Center (${part}): ${changed.map(c => c.replace(/_/g, ' ')).join(', ')}`);
     ids.push(doorId);
     changed.forEach(c => changedAll.add(c));
   }
@@ -2365,7 +2365,7 @@ app.post('/api/integrations/eest/assets/removed', eestAuth, async (req, res) => 
       await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, removed_in_eest_at) VALUES ('doors',$1,$2,CURRENT_TIMESTAMP)
         ON CONFLICT (asset_table, asset_id) DO UPDATE SET removed_in_eest_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`, [String(p.door_id), eestId]);
       await pool.query('DELETE FROM eest_door_parts WHERE eest_device_id=$1 AND door_id=$2', [eestId, p.door_id]);
-      await logActivity(p.client_id, req.user.username, 'Updated', `Door ${p.name}: its ${p.part === 'other' ? 'door hardware' : p.part} was removed in EEST${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
+      await logActivity(p.client_id, req.user.username, 'Updated', `Door ${p.name}: its ${p.part === 'other' ? 'door hardware' : p.part} was removed in Operations Center${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
       doorsFlagged.add(p.door_id);
       flagged++;
     }
@@ -2374,7 +2374,7 @@ app.post('/api/integrations/eest/assets/removed', eestAuth, async (req, res) => 
       if (!a || (t === 'doors' && doorsFlagged.has(a.id))) continue;
       await pool.query(`INSERT INTO eest_asset_sources (asset_table, asset_id, eest_device_id, removed_in_eest_at) VALUES ($1,$2,$3,CURRENT_TIMESTAMP)
         ON CONFLICT (asset_table, asset_id) DO UPDATE SET removed_in_eest_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`, [t, String(a.id), eestId]);
-      await logActivity(a.client_id, req.user.username, 'Updated', `${EEST_ASSET_LABEL[t]} ${a.name} was removed in EEST${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
+      await logActivity(a.client_id, req.user.username, 'Updated', `${EEST_ASSET_LABEL[t]} ${a.name} was removed in Operations Center${req.body.project_name ? ' (project ' + String(req.body.project_name).slice(0, 200) + ')' : ''}: flagged for review`);
       flagged++;
     }
     res.json({ flagged });
@@ -2415,7 +2415,7 @@ EEST_SENDERS['service-due'] = async function () {
   const body = await serviceDuePayload();
   if (!body.clients.length) return;
   const r = await callEest('POST', '/service-due', body);
-  await logActivity(1, 'CAMS', 'Updated', `Service due list sent to EEST: ${r.tasksCreated || 0} visit${r.tasksCreated === 1 ? '' : 's'} booked, ${r.devicesAdded || 0} device${r.devicesAdded === 1 ? '' : 's'} added, ${r.leads || 0} SLA lead${r.leads === 1 ? '' : 's'}`);
+  await logActivity(1, 'CAMS', 'Updated', `Service due list sent to Operations Center: ${r.tasksCreated || 0} visit${r.tasksCreated === 1 ? '' : 's'} booked, ${r.devicesAdded || 0} device${r.devicesAdded === 1 ? '' : 's'} added, ${r.leads || 0} SLA lead${r.leads === 1 ? '' : 's'}`);
 };
 
 // Once per Jamaica day (checked hourly, so a missed run catches up).
@@ -2452,7 +2452,7 @@ EEST_SENDERS['renewals'] = async function () {
   const body = await renewalsPayload();
   if (!body.clients.length) return;
   const r = await callEest('POST', '/renewals', body);
-  if (r.leadsCreated || r.itemsAdded) await logActivity(1, 'CAMS', 'Updated', `Expiring warranties and MSAs sent to EEST: ${r.leadsCreated || 0} renewal lead${r.leadsCreated === 1 ? '' : 's'} created, ${r.itemsAdded || 0} item${r.itemsAdded === 1 ? '' : 's'} added`);
+  if (r.leadsCreated || r.itemsAdded) await logActivity(1, 'CAMS', 'Updated', `Expiring warranties and MSAs sent to Operations Center: ${r.leadsCreated || 0} renewal lead${r.leadsCreated === 1 ? '' : 's'} created, ${r.itemsAdded || 0} item${r.itemsAdded === 1 ? '' : 's'} added`);
 };
 
 // Once per Jamaica day, like the service due list.
@@ -2473,7 +2473,7 @@ app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) =>
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const items = Array.isArray(req.body.items) ? req.body.items.slice(0, 500) : [];
   const taskId = String(req.body.task_id || '').slice(0, 60);
-  const by = String(req.body.by || '').replace(/[\r\n]/g, ' ').trim().slice(0, 80) || 'EEST';
+  const by = String(req.body.by || '').replace(/[\r\n]/g, ' ').trim().slice(0, 80) || 'Operations Center';
   if (!items.length) return res.status(400).json({ error: 'items is required' });
   try {
     let updated = 0, missing = 0;
@@ -2482,7 +2482,7 @@ app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) =>
       const r = await pool.query(`UPDATE ${it.type} SET next_service_due = ($1::date + make_interval(months => ${slaMonthsSql(`${it.type}.client_id`)}))::date, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING name, client_id`, [jamaicaToday(), it.id]);
       if (!r.rowCount) { missing++; continue; }
       updated++;
-      await logActivity(r.rows[0].client_id, req.user.username, 'Updated', `${r.rows[0].name}: Serviced (EEST task ${taskId}) by ${by}`);
+      await logActivity(r.rows[0].client_id, req.user.username, 'Updated', `${r.rows[0].name}: Serviced (Operations Center task ${taskId}) by ${by}`);
     }
     if (!updated && missing) return res.status(404).json({ error: 'Asset not found', updated, missing });
     res.json({ updated, missing });
@@ -2621,7 +2621,7 @@ app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMid
       { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, costSeen, attachment, user: { name: req.user.name || nameFromEmail(req.user.email), email: req.user.email } });
     clearPortalCache(c.eest_client_id);
     // Nothing is logged for a demo project.
-    if (!demoProject) await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
+    if (!demoProject) await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (Operations Center project)`);
     res.json({ success: true });
   } catch (err) { portalEestError(res, err); }
 });
@@ -2896,7 +2896,7 @@ function requireInstallationAccess(req, res, next) {
     return res.status(403).json({ error: 'Installation jobs are only available to E-Tech staff signed in with Microsoft.' });
   }
   if (!eestOrigin() || !process.env.CAMS_INTEGRATION_KEY) {
-    return res.status(503).json({ error: "The EEST link isn't set up on the CAMS server yet (EEST_API_URL and CAMS_INTEGRATION_KEY). Ask an admin." });
+    return res.status(503).json({ error: "The Operations Center link isn't set up on the CAMS server yet (EEST_API_URL and CAMS_INTEGRATION_KEY). Ask an admin." });
   }
   next();
 }
@@ -2922,16 +2922,16 @@ async function forwardToEest(req, res, method, eestPath, body) {
     });
   } catch (err) {
     console.error(`EEST ${method} ${eestPath} failed:`, err.message);
-    return res.status(502).json({ error: "Couldn't reach EEST. Try again in a minute." });
+    return res.status(502).json({ error: "Couldn't reach Operations Center. Try again in a minute." });
   }
   let data;
-  try { data = JSON.parse(await response.text()); } catch (e) { data = { error: `EEST returned an unexpected response (${response.status})` }; }
+  try { data = JSON.parse(await response.text()); } catch (e) { data = { error: `Operations Center returned an unexpected response (${response.status})` }; }
   // A 401 from EEST means CAMS's integration key is wrong — not the tech's
   // session. Passing 401 on would sign them out of the field app, so it goes
   // back as 502 with EEST's message instead. Every other status passes through.
   if (response.status === 401) {
     console.error('EEST rejected the integration key:', data && data.error);
-    return res.status(502).json({ error: 'EEST refused the CAMS integration key (' + ((data && data.error) || 'unauthorized') + '). Ask an admin to check CAMS_INTEGRATION_KEY.' });
+    return res.status(502).json({ error: 'Operations Center refused the CAMS integration key (' + ((data && data.error) || 'unauthorized') + '). Ask an admin to check CAMS_INTEGRATION_KEY.' });
   }
   if (response.ok && data) {
     if (Array.isArray(data.projects)) {
@@ -5793,14 +5793,14 @@ function eestHours(h) {
 }
 async function eestReportSections(clientId, range) {
   const c = (await pool.query('SELECT eest_client_id FROM clients WHERE id=$1', [clientId])).rows[0];
-  if (!c || !c.eest_client_id) return { html: '', status: { included: false, note: 'Client is not linked to EEST, so no project or maintenance sections.' } };
-  if (!eestBase() || !eestKey()) return { html: '', status: { included: false, note: 'EEST link is not set up, so no project or maintenance sections.' } };
+  if (!c || !c.eest_client_id) return { html: '', status: { included: false, note: 'Client is not linked to Operations Center, so no project or maintenance sections.' } };
+  if (!eestBase() || !eestKey()) return { html: '', status: { included: false, note: 'Operations Center link is not set up, so no project or maintenance sections.' } };
   let s;
   try {
     s = await callEest('GET', `/client-summary?client=${encodeURIComponent(c.eest_client_id)}&month=${range.period}`);
   } catch (err) {
-    await logActivity(clientId, 'CAMS', 'Updated', `Monthly report for ${range.period} built without EEST sections: ${err.message}`);
-    return { html: '', status: { included: false, note: `EEST couldn't be reached (${String(err.message).slice(0, 200)}), so the report went without its project, maintenance and service sections.` } };
+    await logActivity(clientId, 'CAMS', 'Updated', `Monthly report for ${range.period} built without Operations Center sections: ${err.message}`);
+    return { html: '', status: { included: false, note: `Operations Center couldn't be reached (${String(err.message).slice(0, 200)}), so the report went without its project, maintenance and service sections.` } };
   }
   const fmtDay = v => v ? new Date(v).toLocaleDateString('en-GB', { timeZone: 'America/Jamaica', day: 'numeric', month: 'short', year: 'numeric' }) : '—';
   const table = (head, rows) => `<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%;margin-top:12px;"><tr style="background:#f0f0f0;">${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.join('')}</table>`;
@@ -5836,7 +5836,7 @@ async function eestReportSections(clientId, range) {
       `<tr><td><strong>Time to resolve</strong></td><td>${eestHours(avg(resolve))}</td>${t ? `<td>${eestHours(t.resolveHours)}</td>` : ''}</tr>`,
     ]) + `<p style="color:#666;font-size:12px;">Across ${reqs.length} service request${reqs.length === 1 ? '' : 's'} closed this month, from when each was raised.</p>`;
   }
-  return { html, status: { included: true, note: 'Project, maintenance and service sections included from EEST.' } };
+  return { html, status: { included: true, note: 'Project, maintenance and service sections included from Operations Center.' } };
 }
 
 async function buildClientReport(clientId, range) {

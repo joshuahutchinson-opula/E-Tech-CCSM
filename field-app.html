@@ -1083,7 +1083,7 @@ async function processSyncQueue() {
   var remaining = [];
   var succeeded = 0;
   var hitOffline = false;
-  var eestDown = false;   // CAMS answered but EEST didn't: hold installation changes, keep their order
+  var eestDown = false;   // CAMS answered but Operations Center didn't: hold installation changes, keep their order
   try {
     for (var i = 0; i < q.length; i++) {
       if (hitOffline || (eestDown && isInstallAction(q[i]))) { remaining.push(q[i]); continue; }
@@ -1128,7 +1128,7 @@ async function processSyncQueue() {
     syncing = false;
   }
   saveSyncQueue(remaining);
-  if (eestDown) toast("EEST isn't reachable right now — installation changes stay on this phone and sync next time", 'warning');
+  if (eestDown) toast("Operations Center isn't reachable right now — installation changes stay on this phone and sync next time", 'warning');
   if (succeeded > 0) {
     toast(plural(succeeded, 'offline change') + ' synced', 'success');
     await loadData();
@@ -2105,11 +2105,11 @@ function renderInstallation() {
   var ps = instProjects(), openId = instProjectId || instTop();
   var html;
   if (!INSTALL_JOBS) html = instProblemHtml();
-  else if (!ps.length) html = emptyState('ti-clipboard-check', 'No installation jobs right now', 'Projects in Installation or Commissioning that you\'re on in EEST, and maintenance visits assigned to you, show up here.', 'Refresh', 'refresh');
+  else if (!ps.length) html = emptyState('ti-clipboard-check', 'No installation jobs right now', 'Projects in Installation or Commissioning that you\'re on in Operations Center, and maintenance visits assigned to you, show up here.', 'Refresh', 'refresh');
   else if (openId) html = instProjectHtml(instFindProject(openId), !instProjectId);
   else html = instListHtml(ps);
   // Jobs on screen are from an earlier load; say why they may be out of date.
-  if (INSTALL_JOBS && installProblem) html = '<p class="note-box inst-stale"><i class="ti ti-alert-triangle" aria-hidden="true"></i> Couldn\'t refresh from EEST (' + esc(installProblem.message) + '). Showing your jobs as last loaded.</p>' + html;
+  if (INSTALL_JOBS && installProblem) html = '<p class="note-box inst-stale"><i class="ti ti-alert-triangle" aria-hidden="true"></i> Couldn\'t refresh from Operations Center (' + esc(installProblem.message) + '). Showing your jobs as last loaded.</p>' + html;
   container.innerHTML = '<div class="level' + (dir === 'fwd' ? ' slide-fwd' : dir === 'back' ? ' slide-back' : '') + '">' + html + '</div>';
   if (dir) {
     document.getElementById('field-content').scrollTop = dir === 'back' ? instListScroll : 0;
@@ -2119,12 +2119,12 @@ function renderInstallation() {
 }
 function instProblemHtml() {
   var p = installProblem;
-  if (!p) return emptyState('ti-cloud-off', 'No saved installation jobs', 'Connect once to load your jobs from EEST.', 'Refresh', 'refresh');
+  if (!p) return emptyState('ti-cloud-off', 'No saved installation jobs', 'Connect once to load your jobs from Operations Center.', 'Refresh', 'refresh');
   if (p.status === 403) {
     var desc = /X-User-Email/.test(p.message)
-      ? 'EEST doesn\'t have ' + ((currentUser && currentUser.email) || 'your email') + ' on its team list. Ask an admin to add you.'
+      ? 'Operations Center doesn\'t have ' + ((currentUser && currentUser.email) || 'your email') + ' on its team list. Ask an admin to add you.'
       : p.message;
-    return emptyState('ti-link-off', 'Your account isn\'t linked to EEST', desc, 'Refresh', 'refresh');
+    return emptyState('ti-link-off', 'Your account isn\'t linked to Operations Center', desc, 'Refresh', 'refresh');
   }
   if (p.status === 503) return emptyState('ti-plug-off', 'Installation isn\'t available right now', p.message, 'Refresh', 'refresh');
   return emptyState('ti-alert-circle', 'Couldn\'t load your installation jobs', p.message, 'Try again', 'refresh');
@@ -2305,7 +2305,7 @@ async function saveInstallDevice(btn) {
     var updated = await apiCall('/installation/devices/' + encodeURIComponent(f.device.id), { method: 'PATCH', body: JSON.stringify(body) });
     replaceInstallDevice(updated);
     instAfterChange(sheet, true);
-    toast('Saved to EEST', 'success');
+    toast('Saved to Operations Center', 'success');
   } catch (err) {
     if (err.isAuth) return;
     if (err.isOffline) {
@@ -3034,7 +3034,7 @@ function fieldTourSteps() {
     { target: ['#install-card'], title: 'Install the app', text: 'Tap Install to add CAMS Field to your home screen, so it opens full screen like any other app. On an iPhone, open this page in Safari, tap Share, then Add to Home Screen. Install app is also under Profile. If it\'s already on your home screen, you\'re set.' },
     { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment: pick a client, then a site (zone), then a device. Search by name, site, IP or MAC, or show offline devices only. Tap a device to see its details and add a comment. Cameras also show their login (username and password), which you can change; clients never see it.' },
     { target: [tab('tickets')], title: 'Tickets', text: 'Your service requests. Switch between Mine and All and filter by status. Open one to see its history, add a note, change its status or resolve it, or message the client: tick Waiting on client to ask them a question. The badge counts your open tickets, and a dot means unread messages. Tickets tagged Demo are demo data and show under All only.' },
-    { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from EEST: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours. Maintenance visits booked in EEST show here too: mark a device Complete when it\'s serviced and its Next Service Due moves three months ahead (or at the client\'s SLA interval).' },
+    { target: [tab('installation')], title: 'Installation', text: 'Your installation jobs from Operations Center: projects, then zones and devices. Open a device to fill in its as-built details and add photos. Assigned to me shows just yours. Maintenance visits booked in Operations Center show here too: mark a device Complete when it\'s serviced and its Next Service Due moves three months ahead (or at the client\'s SLA interval).' },
     { target: ['#refresh-btn'], title: 'Working offline', text: 'With no signal, the app shows what\'s saved on this phone. Notes, status changes, comments and installation updates are queued, a badge up here shows how many are waiting, and they sync by themselves when you\'re back online (tap the badge to sync now). Pull down or tap refresh to update.' },
     { target: [tab('profile')], title: 'Need help?', text: 'Profile has your theme, Sync now and Log out, and Help, which replays this tour. If something in CAMS Field isn\'t working, email support@e-techsystemsja.com.', last: true }
   ];
