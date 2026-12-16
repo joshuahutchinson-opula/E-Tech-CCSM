@@ -1771,8 +1771,18 @@ function eestPassthrough(req, res, next) {
 app.get('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   try {
-    const rows = (await pool.query('SELECT id, name, eest_client_id FROM clients ORDER BY LOWER(name)')).rows;
-    res.json(rows.map(r => ({ id: r.id, name: r.name, eest_client_id: r.eest_client_id || null })));
+    const rows = (await pool.query('SELECT id, name, full_name, eest_client_id FROM clients ORDER BY LOWER(name)')).rows;
+    // INT-9: the names each client had before it was renamed (from the activity log's "Client A
+    // renamed to B" lines), oldest first, so Operations Center can recover a client's code.
+    const renames = (await pool.query("SELECT detail FROM activity_log WHERE detail LIKE 'Client % renamed to %' ORDER BY created_at, id")).rows
+      .map(r => /^Client (.+) renamed to (.+)$/.exec(r.detail)).filter(Boolean).map(m => ({ from: m[1], to: m[2] }));
+    const formerNames = name => {
+      const out = [];
+      let cur = name;
+      for (let i = renames.length - 1; i >= 0 && out.length < 20; i--) if (renames[i].to === cur && !out.includes(renames[i].from) && renames[i].from !== name) { out.unshift(renames[i].from); cur = renames[i].from; }
+      return out;
+    };
+    res.json(rows.map(r => ({ id: r.id, name: r.name, full_name: r.full_name || null, eest_client_id: r.eest_client_id || null, former_names: formerNames(r.name) })));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1802,20 +1812,22 @@ async function saveEestSla(db, clientId, body) {
      has('sla_interval_months') && Number.isInteger(months) && months >= 1 && months <= 12, Number.isInteger(months) && months >= 1 && months <= 12 ? months : 3]);
 }
 
-// POST { name, eest_client_id, maintenance_sla?, sla_* } — a client created in EEST. Returns the CAMS
+// POST { name, full_name?, eest_client_id, maintenance_sla?, sla_* } — a client created in EEST (name is
+// its code, INT-9; full_name is shown to staff only). Returns the CAMS
 // client it's linked to; 409 (needs_match) when CAMS already has a client by
 // that name, for an admin to match in EEST.
 app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 200) : '';
   const eestId = typeof req.body.eest_client_id === 'string' ? req.body.eest_client_id.trim() : '';
+  const fullName = typeof req.body.full_name === 'string' ? req.body.full_name.trim().slice(0, 300) || null : null;
   if (!name || !eestId) return res.status(400).json({ error: 'name and eest_client_id are required' });
   try {
     const linked = (await pool.query('SELECT id, name FROM clients WHERE eest_client_id=$1', [eestId])).rows[0];
-    if (linked) { await saveEestSla(pool, linked.id, req.body); await applyEestLogos(pool, linked.id, req.body.logos); return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId }); }
+    if (linked) { if (fullName) await pool.query('UPDATE clients SET full_name=$1 WHERE id=$2', [fullName, linked.id]); await saveEestSla(pool, linked.id, req.body); await applyEestLogos(pool, linked.id, req.body.logos); return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId }); }
     const same = (await pool.query('SELECT id, eest_client_id FROM clients WHERE LOWER(TRIM(name))=LOWER($1) LIMIT 1', [name])).rows[0];
     if (same) return res.status(409).json({ error: `CAMS already has a client called ${name}. Match it in EEST (Clients › CAMS).`, needs_match: true, cams_client_id: same.id });
-    const created = (await pool.query('INSERT INTO clients (name, eest_client_id) VALUES ($1, $2) RETURNING id, name', [name, eestId])).rows[0];
+    const created = (await pool.query('INSERT INTO clients (name, eest_client_id, full_name) VALUES ($1, $2, $3) RETURNING id, name', [name, eestId, fullName])).rows[0];
     await saveEestSla(pool, created.id, req.body);
     await applyEestLogos(pool, created.id, req.body.logos);
     await logActivity(created.id, req.user.username, 'Created', 'Client ' + name + ' added');
@@ -1823,8 +1835,9 @@ app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// PUT { name?, eest_client_id?, maintenance_sla?, sla_*? } — EEST renames the
-// client (it owns the name), sets its SLA, or links / unlinks it
+// PUT { name?, full_name?, eest_client_id?, maintenance_sla?, sla_*? } — EEST renames the
+// client (it owns the name: the client's code, INT-9), updates its full name (staff only), sets
+// its SLA, or links / unlinks it
 // (eest_client_id null) after an admin's match.
 app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
@@ -1834,6 +1847,7 @@ app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
   const newName = has('name') ? String(req.body.name || '').trim().slice(0, 200) : undefined;
   if (newName !== undefined && !newName) return res.status(400).json({ error: 'Client name is required' });
   const eestId = has('eest_client_id') ? (req.body.eest_client_id ? String(req.body.eest_client_id).trim() : null) : undefined;
+  const fullName = has('full_name') ? (String(req.body.full_name || '').trim().slice(0, 300) || null) : undefined;
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
@@ -1849,6 +1863,7 @@ app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
       await db.query('UPDATE service_requests SET client=$1 WHERE client=$2', [newName, cur.name]);
     }
     if (eestId !== undefined) await db.query('UPDATE clients SET eest_client_id=$1 WHERE id=$2', [eestId, id]);
+    if (fullName !== undefined) await db.query('UPDATE clients SET full_name=$1 WHERE id=$2', [fullName, id]);
     await saveEestSla(db, id, req.body);
     const logosApplied = await applyEestLogos(db, id, req.body.logos);
     await db.query('COMMIT');
@@ -3784,7 +3799,7 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   if (!dbConnected) return res.json([]);
   try {
-    const result = await pool.query(`SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,maintenance_sla,
+    const result = await pool.query(`SELECT id,name,full_name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,maintenance_sla,
       to_char(sla_start,'YYYY-MM-DD') AS sla_start, to_char(sla_end,'YYYY-MM-DD') AS sla_end, sla_interval_months,
       ${slaMonthsSql('clients.id')} AS service_interval_months, portal_demo,
       (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs, eest_client_id FROM clients`);
@@ -5411,6 +5426,8 @@ const SERVICE_DUE_SCHEMA = SERVICE_DUE_TABLES.map(t => `DO $$
 // each CAMS client and zone is linked to, and the queue of calls to EEST.
 const EEST_LINK_SCHEMA = [
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS eest_client_id TEXT`,
+  // INT-9 (migrations/026_client_full_name.sql): the full name sent by Operations Center, for staff.
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS full_name TEXT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS clients_eest_client_id_key ON clients (eest_client_id) WHERE eest_client_id IS NOT NULL`,
   `ALTER TABLE zones ADD COLUMN IF NOT EXISTS eest_site_id TEXT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS zones_eest_site_id_key ON zones (eest_site_id) WHERE eest_site_id IS NOT NULL`,
