@@ -361,6 +361,53 @@ async function sendEmailNotification(to, subject, body, authHeader) {
   }
 }
 
+// ---- Email preferences for client users (FEAT-010) ----
+// Each non-essential email to a client user checks their choice first.
+// Invites, password resets and security messages are always sent. Defaults:
+// everything for client admins; for client users, replies on their own
+// requests and visits / site access. users.email_prefs NULL = the defaults.
+const EMAIL_PREFS = [
+  { key: 'sr_own', label: 'Replies on my service requests' },
+  { key: 'sr_all', label: "Updates on all my organisation's service requests" },
+  { key: 'visits', label: 'Maintenance visits and site access requests' },
+  { key: 'renewals', label: 'Renewals and expiring warranties/MSAs' },
+  { key: 'monthly_report', label: 'Monthly report' },
+];
+const EMAIL_PREF_KEYS = EMAIL_PREFS.map(p => p.key);
+function emailPrefsOf(u) {
+  const admin = u && u.role === 'client_admin';
+  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin };
+  const saved = (u && u.email_prefs && typeof u.email_prefs === 'object') ? u.email_prefs : {};
+  const out = {};
+  for (const k of EMAIL_PREF_KEYS) out[k] = typeof saved[k] === 'boolean' ? saved[k] : defaults[k];
+  return out;
+}
+// Active users of a client with their choices.
+async function clientUsersWithPrefs(clientId) {
+  return (await pool.query("SELECT id, LOWER(email) AS email, role, email_prefs FROM users WHERE client_id=$1 AND status='active'", [clientId])).rows
+    .map(u => ({ ...u, prefs: emailPrefsOf(u) }));
+}
+// Drops client users who switched this kind of email off. Addresses that
+// aren't CAMS users (a client's contact email, extra report recipients) stay.
+async function filterByEmailPref(emails, key) {
+  const list = normaliseEmails(emails);
+  if (!list.length) return list;
+  const users = (await pool.query("SELECT LOWER(email) AS email, role, email_prefs FROM users WHERE LOWER(email) = ANY($1::text[])", [list])).rows;
+  const off = new Set(users.filter(u => !emailPrefsOf(u)[key]).map(u => u.email));
+  return list.filter(e => !off.has(e));
+}
+// One-click link that turns off just this kind of email for this user.
+const emailPrefSig = (userId, key) => crypto.createHmac('sha256', process.env.JWT_SECRET).update(`email-pref:${userId}:${key}`).digest('base64url');
+async function emailPrefsFooter(email, key) {
+  try {
+    const u = (await pool.query("SELECT id FROM users WHERE LOWER(email)=LOWER($1)", [email])).rows[0];
+    if (!u || !EMAIL_PREF_KEYS.includes(key)) return '';
+    const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
+    const link = `${appUrl}/api/email-prefs/one-click?t=${u.id}.${key}.${emailPrefSig(u.id, key)}`;
+    return `<hr><p style="color:#888;font-size:12px;"><a href="${link}" style="color:#888;">Change which emails you get</a> · You can also change them in CAMS under My email settings.</p>`;
+  } catch (err) { return ''; }
+}
+
 // Every active user of a client, lowercased and de-duplicated.
 async function getClientUserEmails(clientId) {
   const result = await pool.query("SELECT DISTINCT LOWER(email) AS email FROM users WHERE client_id=$1 AND status='active'", [clientId]);
@@ -368,13 +415,19 @@ async function getClientUserEmails(clientId) {
 }
 
 // One email per client user (never a shared To/CC). Returns how many were
-// sent; skips without a client or token, and never throws.
-async function notifyClientUsers(clientId, subject, html, token) {
+// sent; skips without a client or token, and never throws. With an SR, each
+// user's choice decides (FEAT-010): the person who raised it gets it with
+// "Replies on my service requests", everyone else with "Updates on all my
+// organisation's service requests".
+async function notifyClientUsers(clientId, subject, html, token, sr) {
   if (!clientId || !token) return 0;
   let sent = 0;
   try {
-    for (const email of await getClientUserEmails(clientId)) {
-      if (await sendEmailNotification(email, subject, html, `Bearer ${token}`)) sent++;
+    const creator = String((sr && sr.created_by) || '').toLowerCase();
+    for (const u of await clientUsersWithPrefs(clientId)) {
+      const key = sr && u.email === creator ? 'sr_own' : 'sr_all';
+      if (!u.prefs[key]) continue;
+      if (await sendEmailNotification(u.email, subject, html + await emailPrefsFooter(u.email, key), `Bearer ${token}`)) sent++;
     }
   } catch (err) {
     console.error('Could not notify client users:', err.message);
@@ -442,13 +495,13 @@ function notifyRequestReceived(sr, token) {
   if (!sr || !sr.client_id || isDemoSr(sr)) return Promise.resolve(0);
   return notifyClientUsers(sr.client_id, `[CAMS] Request received: ${sr.sr_id} — ${sr.subject}`,
     srClientEmailHtml(`Request received: ${sr.sr_id}`, [['SR ID', sr.sr_id], ['Subject', sr.subject], ['Site', sr.site], ['Priority', sr.priority]],
-      'E-Tech has been notified and will assign a technician.'), token);
+      'E-Tech has been notified and will assign a technician.'), token, sr);
 }
 function notifyTechnicianAssigned(sr, tech, priority, token) {
   if (!sr || !sr.client_id || !isRealTech(tech) || isDemoSr(sr)) return Promise.resolve(0);
   return notifyClientUsers(sr.client_id, `[CAMS] Technician assigned: ${sr.sr_id} — ${sr.subject}`,
     srClientEmailHtml(`Technician assigned: ${sr.sr_id}`, [['SR ID', sr.sr_id], ['Subject', sr.subject], ['Site', sr.site], ['Priority', priority || sr.priority], [tech.includes(',') ? 'Technicians' : 'Technician', tech]],
-      `${tech} from E-Tech ${tech.includes(',') ? 'have' : 'has'} been assigned to your request.`), token);
+      `${tech} from E-Tech ${tech.includes(',') ? 'have' : 'has'} been assigned to your request.`), token, sr);
 }
 
 // ============================================================
@@ -3130,7 +3183,7 @@ app.put('/api/service-requests/:id', authMiddleware, async (req, res) => {
         // users yet (still on the shared KFTL/KWL/PAJ-style logins), so
         // this is expected to no-op for now — that's fine, the support@
         // email above always goes out regardless.
-        const clientUsersNotified = await notifyClientUsers(sr.client_id, resolvedSubject, reportBody, graphToken);
+        const clientUsersNotified = await notifyClientUsers(sr.client_id, resolvedSubject, reportBody, graphToken, sr);
         await logActivity(logClientId, req.user.username, 'Notified', `SR ${sr.sr_id} resolution emailed to support@e-techsystemsja.com` + (clientUsersNotified > 0 ? ` and ${clientUsersNotified} registered client user${clientUsersNotified === 1 ? '' : 's'}` : ' (no registered client users to notify)'));
       } else {
         console.error('Cannot send SR-resolved email — no Graph token available for the shared mailbox');
@@ -3227,14 +3280,20 @@ async function emailSrMessage(sr, msg) {
     `<blockquote style="border-left:3px solid #6366f1;margin:12px 0;padding:8px 12px;white-space:pre-wrap;">${escapeHtml(msg.body)}</blockquote>` +
     `<p><strong>From:</strong> ${escapeHtml(msg.author_name)}</p>` +
     `<p><a href="${appUrl}" style="display:inline-block;padding:10px 18px;background:#6366f1;color:#ffffff;border-radius:6px;text-decoration:none;">Open in CAMS</a></p>`;
-  let to;
   if (fromEtech) {
     if (!sr.client_id) return;
-    to = (await pool.query(`SELECT DISTINCT LOWER(email) AS email FROM users WHERE client_id=$1 AND status='active' AND (role='client_admin' OR LOWER(email)=LOWER($2))`,
-      [sr.client_id, sr.created_by || ''])).rows.map(r => r.email);
-  } else {
-    to = [ADMIN_EMAIL, ...parseAssignees(sr.assigned_to).map(n => TECH_EMAILS[n]).filter(Boolean)];
+    // The person who raised it (Replies on my service requests) and the
+    // client admins (Updates on all my organisation's service requests), each
+    // only if they want it (FEAT-010).
+    const creator = String(sr.created_by || '').toLowerCase();
+    for (const u of await clientUsersWithPrefs(sr.client_id)) {
+      const key = u.email === creator ? 'sr_own' : (u.role === 'client_admin' ? 'sr_all' : null);
+      if (!key || !u.prefs[key]) continue;
+      await sendEmailNotification(u.email, subject, html + await emailPrefsFooter(u.email, key), `Bearer ${token}`);
+    }
+    return;
   }
+  const to = [ADMIN_EMAIL, ...parseAssignees(sr.assigned_to).map(n => TECH_EMAILS[n]).filter(Boolean)];
   for (const email of [...new Set(to)]) await sendEmailNotification(email, subject, html, `Bearer ${token}`);
 }
 
@@ -3459,7 +3518,11 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
       (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs, eest_client_id FROM clients`);
     // INT-8: where this client's portal users are managed (EEST's client page).
     const ops = eestAppUrl();
-    res.json(result.rows.map(r => ({ ...r, users_url: ops && r.eest_client_id ? `${ops}/clients/${encodeURIComponent(r.eest_client_id)}?tab=users` : (ops ? `${ops}/clients` : '') })));
+    // FEAT-010: kinds of email that no active user of the client gets any more.
+    const byClient = {};
+    for (const u of (await pool.query("SELECT client_id, role, email_prefs FROM users WHERE status='active'")).rows) (byClient[u.client_id] = byClient[u.client_id] || []).push(emailPrefsOf(u));
+    const gaps = id => (byClient[id] || []).length ? EMAIL_PREFS.filter(p => byClient[id].every(x => !x[p.key])).map(p => p.label) : [];
+    res.json(result.rows.map(r => ({ ...r, email_gaps: gaps(r.id), users_url: ops && r.eest_client_id ? `${ops}/clients/${encodeURIComponent(r.eest_client_id)}?tab=users` : (ops ? `${ops}/clients` : '') })));
   } catch (err) { res.json([]); }
 });
 
@@ -3474,6 +3537,61 @@ app.get('/api/my-client', authMiddleware, async (req, res) => {
     const me = await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
     res.json({ ...result.rows[0], onboarding_required: onboardingRequired(me.rows[0] || req.user), name_required: nameRequired(me.rows[0]) });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- My email settings (FEAT-010) ----
+app.get('/api/me/email-prefs', authMiddleware, async (req, res) => {
+  if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const u = (await pool.query('SELECT role, email_prefs FROM users WHERE id=$1', [req.user.id])).rows[0];
+    res.json({ options: EMAIL_PREFS, prefs: emailPrefsOf(u) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/me/email-prefs', authMiddleware, async (req, res) => {
+  if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const u = (await pool.query('SELECT role, email_prefs FROM users WHERE id=$1', [req.user.id])).rows[0];
+    const prefs = emailPrefsOf(u);
+    for (const k of EMAIL_PREF_KEYS) if (typeof req.body?.[k] === 'boolean') prefs[k] = req.body[k];
+    await pool.query('UPDATE users SET email_prefs=$1 WHERE id=$2', [JSON.stringify(prefs), req.user.id]);
+    await logActivity(req.user.client_id, req.user.email, 'Updated', 'Changed their email settings');
+    res.json({ prefs });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// The footer link: a page with one button that turns off only that kind of
+// email (a button, so mail scanners opening the link change nothing).
+function emailPrefPage(title, body) {
+  const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} — CAMS</title><style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0e14;color:#e8ecf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}.c{max-width:420px;background:#141924;border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:28px}h2{margin:0 0 10px;font-size:19px}p{font-size:14px;line-height:1.5;color:rgba(255,255,255,.75)}button{padding:10px 18px;border:0;border-radius:8px;background:#4f8cf7;color:#fff;font-size:14px;font-weight:600;cursor:pointer}a{color:#60a5fa}</style></head><body><div class="c"><h2>${escapeHtml(title)}</h2>${body}<p><a href="${appUrl}">Open CAMS</a> to change all your email settings under My email settings.</p></div></body></html>`;
+}
+async function oneClickPref(req) {
+  const [id, key, sig] = String(req.query.t || '').split('.');
+  if (!/^\d+$/.test(id || '') || !EMAIL_PREF_KEYS.includes(key) || !sig) return null;
+  const want = emailPrefSig(id, key);
+  if (sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return null;
+  const u = (await pool.query("SELECT id, email, client_id, role, email_prefs FROM users WHERE id=$1", [Number(id)])).rows[0];
+  return u ? { u, key, label: EMAIL_PREFS.find(p => p.key === key).label } : null;
+}
+app.get('/api/email-prefs/one-click', passwordResetRateLimit, async (req, res) => {
+  if (!dbConnected) return res.status(503).send('Try again in a moment.');
+  try {
+    const found = await oneClickPref(req);
+    if (!found) return res.status(400).type('html').send(emailPrefPage('This link isn\'t valid', '<p>Open CAMS and use My email settings instead.</p>'));
+    res.type('html').send(emailPrefPage('Stop these emails?', `<p>You'll stop getting <strong>${escapeHtml(found.label.toLowerCase())}</strong> emails at ${escapeHtml(found.u.email)}. Your other email settings stay as they are.</p><form method="post"><button type="submit">Turn off these emails</button></form>`));
+  } catch (err) { res.status(500).send('Something went wrong.'); }
+});
+app.post('/api/email-prefs/one-click', passwordResetRateLimit, async (req, res) => {
+  if (!dbConnected) return res.status(503).send('Try again in a moment.');
+  try {
+    const found = await oneClickPref(req);
+    if (!found) return res.status(400).type('html').send(emailPrefPage('This link isn\'t valid', '<p>Open CAMS and use My email settings instead.</p>'));
+    const prefs = { ...emailPrefsOf(found.u), [found.key]: false };
+    await pool.query('UPDATE users SET email_prefs=$1 WHERE id=$2', [JSON.stringify(prefs), found.u.id]);
+    await logActivity(found.u.client_id, found.u.email, 'Updated', `Turned off "${found.label}" emails from an email link`);
+    res.type('html').send(emailPrefPage('Done', `<p>You won't get <strong>${escapeHtml(found.label.toLowerCase())}</strong> emails any more.</p>`));
+  } catch (err) { res.status(500).send('Something went wrong.'); }
 });
 
 // ---- "What's your name?" (FEAT-008) ----
@@ -4159,7 +4277,7 @@ app.get('/api/my-team', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json({ users: [], invites: [] });
   try {
     const users = await pool.query(
-      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,
+      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.email_prefs,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
        FROM users u
        LEFT JOIN user_zone_access uza ON uza.user_id = u.id
@@ -4167,6 +4285,8 @@ app.get('/api/my-team', authMiddleware, async (req, res) => {
        WHERE u.client_id=$1 GROUP BY u.id ORDER BY u.email`,
       [req.user.client_id]
     );
+    // Which emails each person gets (FEAT-010; shown, not changed, in My Team).
+    for (const u of users.rows) { u.emails = emailPrefsOf(u); delete u.email_prefs; }
     const invites = await pool.query(
       `SELECT i.id,i.email,i.first_name,i.last_name,i.role,i.expires_at,i.created_at,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
@@ -4817,6 +4937,8 @@ const PASSWORD_RESET_SCHEMA = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name TEXT`,
   `ALTER TABLE invites ADD COLUMN IF NOT EXISTS first_name TEXT`,
   `ALTER TABLE invites ADD COLUMN IF NOT EXISTS last_name TEXT`,
+  // FEAT-010: a client user's email choices; NULL = the defaults for their role.
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_prefs JSONB`,
 ];
 
 const EXPIRY_ALERT_SCHEMA = [
@@ -5179,7 +5301,9 @@ function validateReportEmails(v) {
 // the defaults): nobody if reports are off; otherwise the contact email, the
 // client's active users unless include_users is off (minus any excluded
 // ones), plus any extra recipients.
-async function clientRecipients(clientId) {
+// key (FEAT-010): which kind of email, so client users who switched it off
+// are left out ('monthly_report' or 'renewals').
+async function clientRecipients(clientId, key = 'monthly_report') {
   const result = await pool.query(
     `SELECT c.email, s.enabled, s.include_users, s.excluded_user_ids, s.extra_recipients
      FROM clients c LEFT JOIN client_report_settings s ON s.client_id = c.id WHERE c.id = $1`,
@@ -5195,7 +5319,7 @@ async function clientRecipients(clientId) {
     );
     users = u.rows.map(r => r.email);
   }
-  return normaliseEmails([row.email, ...users, ...(row.extra_recipients || [])]);
+  return filterByEmailPref([row.email, ...users, ...(row.extra_recipients || [])], key);
 }
 
 // support@ always gets the admin report, plus any extra recipients.
@@ -5508,7 +5632,10 @@ function buildReport(kind, clientId, range) {
 async function sendStoredReport(report, to, token) {
   try {
     if (!token) throw new Error('Shared mailbox not connected');
-    await postGraphMail(to, report.subject, report.html, `Bearer ${token}`);
+    // A client user gets the "Change which emails you get" footer (FEAT-010).
+    const prefKey = report.kind === 'client' ? 'monthly_report' : (report.kind === 'expiry' && report.client_id ? 'renewals' : null);
+    const footer = prefKey ? await emailPrefsFooter(to, prefKey) : '';
+    await postGraphMail(to, report.subject, report.html + footer, `Bearer ${token}`);
     return null;
   } catch (err) {
     const error = err.response?.data?.error?.message || err.message || 'Send failed';
@@ -5520,7 +5647,7 @@ async function sendStoredReport(report, to, token) {
 // One email per recipient via the shared mailbox token, recording a delivery
 // row for each (a repeat send to the same address updates its row).
 async function sendReport(reportId, recipients, sentBy) {
-  const result = await pool.query('SELECT id, subject, html FROM reports WHERE id=$1', [reportId]);
+  const result = await pool.query('SELECT id, subject, html, kind, client_id FROM reports WHERE id=$1', [reportId]);
   const report = result.rows[0];
   if (!report) throw new Error('Report not found');
   const list = normaliseEmails(recipients);
@@ -5640,7 +5767,7 @@ async function retryFailedReportDeliveries() {
   const token = await getValidGraphToken();
   if (!token) return;
   const due = await pool.query(
-    `SELECT d.id, d.attempts, d.recipient, r.id AS report_id, r.subject, r.html
+    `SELECT d.id, d.attempts, d.recipient, r.id AS report_id, r.subject, r.html, r.kind, r.client_id
      FROM report_deliveries d JOIN reports r ON r.id = d.report_id
      WHERE d.status = 'failed' AND d.attempts < $1 AND d.created_at > CURRENT_TIMESTAMP - INTERVAL '48 hours'
      ORDER BY d.id`,
@@ -5652,7 +5779,7 @@ async function retryFailedReportDeliveries() {
       [d.id, d.attempts]
     );
     if (!claim.rowCount) continue;
-    const error = await sendStoredReport({ id: d.report_id, subject: d.subject, html: d.html }, d.recipient, token);
+    const error = await sendStoredReport({ id: d.report_id, subject: d.subject, html: d.html, kind: d.kind, client_id: d.client_id }, d.recipient, token);
     await pool.query('UPDATE report_deliveries SET status=$2, error=$3 WHERE id=$1', [d.id, error ? 'failed' : 'sent', error]);
   }
 }
@@ -5850,7 +5977,7 @@ async function runExpiryAlerts(now = new Date()) {
     for (const clientId of Object.keys(byClient).map(Number)) {
       if (optedOut.has(clientId)) continue;
       try {
-        const recipients = await clientRecipients(clientId);
+        const recipients = await clientRecipients(clientId, 'renewals');
         if (!recipients.length) continue;
         if (await saveExpiryDigest(clientId, byClient[clientId][0].client_name, byClient[clientId], today, recipients)) clientDigests++;
       } catch (err) {
