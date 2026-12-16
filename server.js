@@ -670,7 +670,7 @@ function filterByZoneAccess(rows, req) {
 // stays E-Tech-staff-only. The asset must belong to their client, and a
 // client_user may only touch assets in the zone(s) assigned to them.
 // Admin and technician requests pass through untouched.
-const CLIENT_EDITABLE_ASSET_TABLES = ['cameras', 'doors', 'servers', 'storage', 'switches', 'intrusion', 'stations', 'monitors', 'other_equipment'];
+const CLIENT_EDITABLE_ASSET_TABLES = ['cameras', 'doors', 'servers', 'storage', 'switches', 'intrusion', 'stations', 'monitors', 'other_equipment', 'software'];
 
 async function blockAssetEdit(req, res, next) {
   if (req.user.role !== 'client_admin' && req.user.role !== 'client_user') return next();
@@ -684,12 +684,14 @@ async function blockAssetEdit(req, res, next) {
   req.body = { status: req.body?.status, comments: req.body?.comments };
 
   try {
-    const result = await pool.query(`SELECT client_id, zone FROM ${table} WHERE id=$1`, [req.params.id]);
+    // Software has no zone: its client sees all of it (GET /api/software), so only the client is checked.
+    const zoned = table !== 'software';
+    const result = await pool.query(`SELECT client_id${zoned ? ', zone' : ''} FROM ${table} WHERE id=$1`, [req.params.id]);
     const asset = result.rows[0];
     if (!asset || asset.client_id !== req.user.client_id) {
       return res.status(404).json({ error: 'Asset not found' });
     }
-    if (req.user.role === 'client_user' && !(req.user.zones || []).includes(asset.zone)) {
+    if (zoned && req.user.role === 'client_user' && !(req.user.zones || []).includes(asset.zone)) {
       return res.status(404).json({ error: 'Asset not found' });
     }
     next();
@@ -1450,6 +1452,36 @@ app.get('/api/software', authMiddleware, async (req, res) => {
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) { res.json([]); }
+});
+
+// Software is edited like any other asset: E-Tech staff change every field, client accounts their
+// comments only (blockAssetEdit checks the client), as for Other equipment.
+app.put('/api/software/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const { id } = req.params;
+  const { name, vendor, version, license_type, status, expiry_date, warranty_expiry, comments } = req.body;
+  try {
+    const userClientId = req.user.role === 'admin' ? null : req.user.client_id;
+    const asset = (await pool.query('SELECT name, client_id FROM software WHERE id=$1', [id])).rows[0];
+    if (!asset) return res.status(404).json({ error: 'Not found' });
+    const assetClient = await getClientNameById(asset.client_id);
+    if (isClientAccount(req)) {
+      await pool.query('UPDATE software SET comments=COALESCE($1,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$2 AND client_id=$3', [comments, id, req.user.client_id]);
+      await logActivity(asset.client_id || req.user.client_id, req.user.username, 'Updated', `Software ${asset.name || id} comments updated (${assetClient})`);
+      return res.json({ success: true });
+    }
+    if (name !== undefined && !String(name).trim()) return res.status(400).json({ error: 'Name is required' });
+    const day = (v) => (v ? String(v).slice(0, 10) : null);
+    // The MSA dates change only when sent (an empty value clears one), so a comments-only save keeps them.
+    const params = [name, vendor, version, license_type, status, day(expiry_date), day(warranty_expiry), comments, id, expiry_date !== undefined, warranty_expiry !== undefined];
+    if (userClientId) params.push(userClientId);
+    await pool.query(
+      `UPDATE software SET name=COALESCE($1,name),vendor=COALESCE($2,vendor),version=COALESCE($3,version),license_type=COALESCE($4,license_type),status=COALESCE($5,status),
+        expiry_date=CASE WHEN $10::boolean THEN $6 ELSE expiry_date END,warranty_expiry=CASE WHEN $11::boolean THEN $7 ELSE warranty_expiry END,comments=COALESCE($8,comments),updated_at=CURRENT_TIMESTAMP
+       WHERE id=$9${userClientId ? ' AND client_id=$12' : ''}`, params);
+    await logActivity(asset.client_id || userClientId || 1, req.user.username, 'Updated', `Software ${asset.name || id} updated (${assetClient})`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ============================================================
