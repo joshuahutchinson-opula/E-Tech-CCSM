@@ -2589,12 +2589,21 @@ app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMid
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const b = req.body || {};
   if (b.decision !== 'approve' && b.decision !== 'decline') return res.status(400).json({ error: 'decision must be approve or decline' });
+  // EEST-020: the amount the client was shown (null when none) and an optional file, both checked again by EEST.
+  const costSeen = typeof b.costSeen === 'number' && isFinite(b.costSeen) ? b.costSeen : null;
+  let attachment;
+  if (b.attachment) {
+    const a = b.attachment;
+    if (typeof a.filename !== 'string' || typeof a.data !== 'string' || !a.filename.trim()) return res.status(400).json({ error: 'The attached file could not be read' });
+    if (Math.floor(a.data.length * 3 / 4) > 7 * 1024 * 1024) return res.status(413).json({ error: 'The attached file is too large (7 MB at most)' });
+    attachment = { filename: a.filename.slice(0, 200), data: a.data, mimetype: typeof a.mimetype === 'string' ? a.mimetype.slice(0, 120) : '' };
+  }
   try {
     const c = await portalProjectFor(req, res);
     if (!c) return;
     const demoProject = c.portal_demo && ((await portalProjects(req)).projects || []).some(p => p.id === req.params.id && p.isDemo);
     await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/change-orders/${encodeURIComponent(req.params.coId)}/decision${portalDemoQuery(c)}`,
-      { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, user: { name: req.user.name || nameFromEmail(req.user.email), email: req.user.email } });
+      { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, costSeen, attachment, user: { name: req.user.name || nameFromEmail(req.user.email), email: req.user.email } });
     clearPortalCache(c.eest_client_id);
     // Nothing is logged for a demo project.
     if (!demoProject) await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
