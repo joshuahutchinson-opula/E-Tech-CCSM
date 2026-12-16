@@ -1596,6 +1596,15 @@ function eestActor(req) {
 }
 // EEST acts as a CAMS admin on these routes only.
 function eestIntegrationUser(req) { return { username: eestActor(req), role: 'admin', via: 'EEST' }; }
+// INT-8: client portal users are managed from EEST (the Operations Center),
+// through the same admin routes, logged as "<admin> (via Operations Center)".
+const EEST_USER_ROUTE = /^\/(users|invites|my-team)(\/|$)/;
+function opsCenterUser(req) {
+  let who = '';
+  try { who = decodeURIComponent(req.get('x-acting-user') || ''); } catch (e) { who = ''; }
+  who = who.replace(/[\r\n]/g, ' ').trim().slice(0, 80);
+  return { username: (who || 'EEST') + ' (via Operations Center)', role: 'admin', via: 'EEST' };
+}
 function eestAuth(req, res, next) {
   if (!checkEestKey(req, res)) return;
   req.eestIntegration = eestIntegrationUser(req);
@@ -1612,13 +1621,24 @@ const EEST_PASSTHROUGH = [
   ['GET', /^\/zones$/],
   ['GET', /^\/zones\/discover$/],
   ['POST', /^\/import\/(cameras|doors|servers|switches|software|stations|monitors|intrusion|storage)$/],
+  // INT-8: client portal users and invites (same checks, emails and log entries as the admin routes).
+  ['GET', /^\/users$/],
+  ['POST', /^\/users\/invite$/],
+  ['PUT', /^\/users\/\d+\/status$/],
+  ['DELETE', /^\/users\/\d+$/],
+  ['POST', /^\/users\/\d+\/send-password-reset$/],
+  ['POST', /^\/users\/\d+\/reset-onboarding$/],
+  ['PUT', /^\/my-team\/\d+\/zones$/],
+  ['PUT', /^\/my-team\/\d+\/name$/],
+  ['DELETE', /^\/invites\/\d+$/],
+  ['POST', /^\/invites\/\d+\/resend$/],
 ];
 function eestPassthrough(req, res, next) {
   if (!req.path.startsWith('/api/integrations/eest/')) return next();
   const sub = req.path.slice('/api/integrations/eest'.length);
   if (!EEST_PASSTHROUGH.some(([m, re]) => m === req.method && re.test(sub))) return next();
   if (!checkEestKey(req, res)) return;
-  req.eestIntegration = eestIntegrationUser(req);
+  req.eestIntegration = EEST_USER_ROUTE.test(sub) ? opsCenterUser(req) : eestIntegrationUser(req);
   req.url = '/api' + req.url.slice('/api/integrations/eest'.length);
   next();
 }
@@ -2679,6 +2699,10 @@ app.get('/api/eest-source/:type/:id', authMiddleware, async (req, res) => {
 const installPhotoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 1 } });
 
 // EEST's origin. Tolerates a trailing slash or /api so either form of the URL works.
+// The Operations Center (EEST) web app, for links staff follow from CAMS.
+function eestAppUrl() {
+  return String(process.env.EEST_APP_URL || '').trim().replace(/\/+$/, '') || eestOrigin();
+}
 function eestOrigin() {
   return String(process.env.EEST_API_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/, '');
 }
@@ -3432,8 +3456,10 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
     const result = await pool.query(`SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,maintenance_sla,
       to_char(sla_start,'YYYY-MM-DD') AS sla_start, to_char(sla_end,'YYYY-MM-DD') AS sla_end, sla_interval_months,
       ${slaMonthsSql('clients.id')} AS service_interval_months, portal_demo,
-      (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs FROM clients`);
-    res.json(result.rows);
+      (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs, eest_client_id FROM clients`);
+    // INT-8: where this client's portal users are managed (EEST's client page).
+    const ops = eestAppUrl();
+    res.json(result.rows.map(r => ({ ...r, users_url: ops && r.eest_client_id ? `${ops}/clients/${encodeURIComponent(r.eest_client_id)}?tab=users` : (ops ? `${ops}/clients` : '') })));
   } catch (err) { res.json([]); }
 });
 
@@ -4021,6 +4047,8 @@ app.post('/api/users/:id/send-password-reset', authMiddleware, requireAdmin, asy
 app.get('/api/users', authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   if (!dbConnected) return res.json([]);
+  // ?client_id= narrows both lists to one client (EEST's Portal users tab, INT-8).
+  const onlyClient = /^\d+$/.test(String(req.query.client_id || '')) ? Number(req.query.client_id) : null;
   try {
     const users = await pool.query(
       `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.onboarded_at,u.client_id,c.name AS client_name,
@@ -4029,11 +4057,13 @@ app.get('/api/users', authMiddleware, async (req, res) => {
        JOIN clients c ON c.id = u.client_id
        LEFT JOIN user_zone_access uza ON uza.user_id = u.id
        LEFT JOIN zones z ON z.id = uza.zone_id
-       GROUP BY u.id, c.name ORDER BY c.name, u.email`
+       WHERE ($1::int IS NULL OR u.client_id = $1)
+       GROUP BY u.id, c.name ORDER BY c.name, u.email`, [onlyClient]
     );
     const invites = await pool.query(
-      `SELECT i.id,i.email,i.first_name,i.last_name,i.role,i.client_id,c.name AS client_name,i.expires_at,i.created_at
-       FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.used_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP ORDER BY c.name, i.email`
+      `SELECT i.id,i.email,i.first_name,i.last_name,i.role,i.client_id,c.name AS client_name,i.expires_at,i.created_at,
+              (SELECT COALESCE(array_agg(z.name ORDER BY z.name), '{}') FROM zones z WHERE z.id = ANY(i.zone_ids)) AS zones
+       FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.used_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP AND ($1::int IS NULL OR i.client_id = $1) ORDER BY c.name, i.email`, [onlyClient]
     );
     res.json({ users: users.rows, invites: invites.rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -4051,11 +4081,17 @@ app.post('/api/users/invite', authMiddleware, async (req, res) => {
   try {
     const client = await pool.query('SELECT name FROM clients WHERE id=$1', [client_id]);
     if (!client.rows[0]) return res.status(404).json({ error: 'Client not found' });
+    // Zones for a client user (optional), only that client's own.
+    let zoneIds = [];
+    if (role === 'client_user' && Array.isArray(req.body.zone_ids) && req.body.zone_ids.length) {
+      const wanted = req.body.zone_ids.map(Number).filter(n => Number.isInteger(n) && n > 0);
+      zoneIds = (await pool.query('SELECT id FROM zones WHERE client_id=$1 AND id = ANY($2::int[])', [client_id, wanted])).rows.map(r => r.id);
+    }
     const { token, tokenHash } = generateInviteToken();
     const expiresAt = new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
     await pool.query(
-      'INSERT INTO invites (email,client_id,role,invited_by,token_hash,expires_at,first_name,last_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
-      [email.toLowerCase(), client_id, role, req.user.username, tokenHash, expiresAt, named.first_name, named.last_name]
+      'INSERT INTO invites (email,client_id,role,invited_by,token_hash,expires_at,first_name,last_name,zone_ids) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      [email.toLowerCase(), client_id, role, req.user.username, tokenHash, expiresAt, named.first_name, named.last_name, zoneIds]
     );
     await sendInviteEmail(email, token, client.rows[0].name, role);
     await logActivity(client_id, req.user.username, 'Invited', `Invited ${named.first_name} ${named.last_name} (${email}) as ${role} for ${client.rows[0].name}`);
@@ -4095,6 +4131,24 @@ app.delete('/api/invites/:id', authMiddleware, async (req, res) => {
     if (!result.rows[0]) return res.status(404).json({ error: 'Invite not found' });
     await logActivity(result.rows[0].client_id, req.user.username, 'Deleted', `Revoked invite for ${result.rows[0].email}`);
     res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Resend a pending invite (INT-8): a new link, valid another INVITE_EXPIRY_DAYS
+// days; the old link stops working.
+app.post('/api/invites/:id/resend', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const invite = (await pool.query('SELECT i.*, c.name AS client_name FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.id=$1 AND i.used_at IS NULL', [req.params.id])).rows[0];
+    if (!invite) return res.status(404).json({ error: 'Invite not found' });
+    const { token, tokenHash } = generateInviteToken();
+    const expiresAt = new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
+    // The new link replaces the old one only once the email has gone.
+    if (!(await sendInviteEmail(invite.email, token, invite.client_name, invite.role))) return res.status(502).json({ error: "Couldn't send the email — check the support mailbox connection." });
+    await pool.query('UPDATE invites SET token_hash=$1, expires_at=$2 WHERE id=$3', [tokenHash, expiresAt, invite.id]);
+    await logActivity(invite.client_id, req.user.username, 'Invited', `Resent the invite to ${invite.email}`);
+    res.json({ success: true, expires_at: expiresAt });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
