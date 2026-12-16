@@ -172,6 +172,13 @@ pool.connect((err, client, release) => {
     // false (the default) = shown white on dark, as before.
     pool.query('ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_keep_colours BOOLEAN DEFAULT false')
       .then(() => console.log('✅ clients.logo_keep_colours column ready'))
+      // INT-7: dark versions, display per theme and the sync stamp (also in
+      // migrations/025), after logo_keep_colours, which the one-time move reads.
+      .then(() => runSchema(CLIENT_LOGO_SCHEMA))
+      .then(() => console.log('✅ Client logo display columns ready'))
+      // Once per client: its logos go to its linked EEST client (INT-7).
+      .then(() => pool.query("UPDATE clients SET logos_sent_eest = true WHERE eest_client_id IS NOT NULL AND NOT logos_sent_eest RETURNING id"))
+      .then(r => r.rows.forEach(c => queueEest('client-logos', c.id)))
       .catch(e => console.error('❌ Could not add clients.logo_keep_colours:', e.message));
     // First-login walkthrough (also in migrations/005). NULL = not done yet.
     pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarded_at TIMESTAMP')
@@ -1769,6 +1776,18 @@ app.get('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// INT-7: a client's logo set, for EEST when it links a client.
+app.get('/api/integrations/eest/clients/:id/logos', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Bad client id' });
+  try {
+    const r = (await pool.query('SELECT logo_url, logo_full_url, logo_dark_url, logo_full_dark_url, logo_display, logos_updated_at FROM clients WHERE id=$1', [id])).rows[0];
+    if (!r) return res.status(404).json({ error: 'Client not found' });
+    res.json(clientLogosOut(r));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // The SLA fields EEST sends with a client (EEST-015): maintenance_sla,
 // sla_start, sla_end (YYYY-MM-DD or null) and sla_interval_months (1-12).
 // Only the fields present are changed. Read-only in CAMS.
@@ -1793,11 +1812,12 @@ app.post('/api/integrations/eest/clients', eestAuth, async (req, res) => {
   if (!name || !eestId) return res.status(400).json({ error: 'name and eest_client_id are required' });
   try {
     const linked = (await pool.query('SELECT id, name FROM clients WHERE eest_client_id=$1', [eestId])).rows[0];
-    if (linked) { await saveEestSla(pool, linked.id, req.body); return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId }); }
+    if (linked) { await saveEestSla(pool, linked.id, req.body); await applyEestLogos(pool, linked.id, req.body.logos); return res.json({ id: linked.id, name: linked.name, eest_client_id: eestId }); }
     const same = (await pool.query('SELECT id, eest_client_id FROM clients WHERE LOWER(TRIM(name))=LOWER($1) LIMIT 1', [name])).rows[0];
     if (same) return res.status(409).json({ error: `CAMS already has a client called ${name}. Match it in EEST (Clients › CAMS).`, needs_match: true, cams_client_id: same.id });
     const created = (await pool.query('INSERT INTO clients (name, eest_client_id) VALUES ($1, $2) RETURNING id, name', [name, eestId])).rows[0];
     await saveEestSla(pool, created.id, req.body);
+    await applyEestLogos(pool, created.id, req.body.logos);
     await logActivity(created.id, req.user.username, 'Created', 'Client ' + name + ' added');
     res.json({ id: created.id, name: created.name, eest_client_id: eestId });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1830,9 +1850,13 @@ app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
     }
     if (eestId !== undefined) await db.query('UPDATE clients SET eest_client_id=$1 WHERE id=$2', [eestId, id]);
     await saveEestSla(db, id, req.body);
+    const logosApplied = await applyEestLogos(db, id, req.body.logos);
     await db.query('COMMIT');
+    if (logosApplied) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} logos updated from EEST`);
     if (renaming) await logActivity(id, req.user.username, 'Updated', `Client ${cur.name} renamed to ${newName}`);
     if (eestId !== undefined && eestId !== (cur.eest_client_id || null)) await logActivity(id, req.user.username, 'Updated', `Client ${renaming ? newName : cur.name} ${eestId ? 'linked to' : 'unlinked from'} its EEST client`);
+    // Newly linked: its logos go to EEST (EEST keeps its own if they're newer).
+    if (eestId && eestId !== (cur.eest_client_id || null)) queueEest('client-logos', id);
     res.json({ id, name: renaming ? newName : cur.name, eest_client_id: eestId !== undefined ? eestId : cur.eest_client_id || null });
   } catch (err) {
     await db.query('ROLLBACK').catch(() => {});
@@ -1958,6 +1982,21 @@ async function callEest(method, p, body) {
 }
 
 const EEST_SENDERS = {
+  // INT-7: logos changed in CAMS's client form go to the linked EEST client (latest change wins there).
+  // A client still on the repo's logo files (logo-<slug>full.png, logo-<slug>.png) sends those,
+  // and one never changed in CAMS sends an old stamp, so anything set in EEST wins.
+  async 'client-logos'(ref) {
+    const c = (await pool.query('SELECT id, name, eest_client_id, logo_url, logo_full_url, logo_dark_url, logo_full_dark_url, logo_display, logos_updated_at FROM clients WHERE id=$1', [ref])).rows[0];
+    if (!c || !c.eest_client_id) return;
+    const logos = clientLogosOut(c);
+    const slug = String(c.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const repoFile = f => { try { const b = fs.readFileSync(path.join(__dirname, f)); return b.length <= CLIENT_LOGO_MAX_BYTES ? 'data:image/png;base64,' + b.toString('base64') : null; } catch { return null; } };
+    if (slug && !logos.full) logos.full = repoFile(`logo-${slug}full.png`);
+    if (slug && !logos.icon) logos.icon = repoFile(`logo-${slug}.png`);
+    if (!logos.full && !logos.icon && !logos.full_dark && !logos.icon_dark) return;
+    if (!logos.updated_at) logos.updated_at = '1970-01-01T00:00:00.000Z';
+    await callEest('PUT', '/clients/logos', { cams_client_id: c.id, logos });
+  },
   async client(ref) {
     const c = (await pool.query('SELECT id, name, eest_client_id FROM clients WHERE id=$1', [ref])).rows[0];
     if (!c || c.eest_client_id) return;
@@ -3736,7 +3775,7 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   if (!dbConnected) return res.json([]);
   try {
-    const result = await pool.query(`SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,maintenance_sla,
+    const result = await pool.query(`SELECT id,name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,maintenance_sla,
       to_char(sla_start,'YYYY-MM-DD') AS sla_start, to_char(sla_end,'YYYY-MM-DD') AS sla_end, sla_interval_months,
       ${slaMonthsSql('clients.id')} AS service_interval_months, portal_demo,
       (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs, eest_client_id FROM clients`);
@@ -3755,7 +3794,7 @@ app.get('/api/my-client', authMiddleware, async (req, res) => {
   if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   try {
-    const result = await pool.query('SELECT id,name,logo_url,logo_full_url,logo_keep_colours FROM clients WHERE id=$1', [req.user.client_id]);
+    const result = await pool.query('SELECT id,name,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display FROM clients WHERE id=$1', [req.user.client_id]);
     if (!result.rows[0]) return res.status(404).json({ error: 'Client not found' });
     // The dashboard checks this on every load to decide on the walkthrough.
     const me = await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
@@ -3914,8 +3953,9 @@ app.post('/api/users/:id/reset-onboarding', authMiddleware, async (req, res) => 
 });
 
 // Client logos are PNG data URLs made by the dashboard's logo processing.
+// INT-7: a light and a dark version of the full logo and of the icon.
 const CLIENT_LOGO_MAX_BYTES = 400 * 1024;
-const LOGO_FIELDS = ['logo_url', 'logo_full_url'];
+const LOGO_FIELDS = ['logo_url', 'logo_full_url', 'logo_dark_url', 'logo_full_dark_url'];
 // Returns an error message, or null when every logo field present is
 // empty/null or a PNG data URL of at most 400 KB.
 function invalidClientLogo(body) {
@@ -3927,7 +3967,53 @@ function invalidClientLogo(body) {
     const bytes = Math.floor(m[1].length * 3 / 4) - (m[1].endsWith('==') ? 2 : m[1].endsWith('=') ? 1 : 0);
     if (bytes > CLIENT_LOGO_MAX_BYTES) return `${key} is too large — logos must be at most 400 KB.`;
   }
+  if (body.logo_display !== undefined && body.logo_display !== null && !cleanLogoDisplay(body.logo_display)) return 'logo_display is not valid.';
   return null;
+}
+
+// INT-7: how each logo shows per theme, { full: { light, dark }, icon: { light, dark } }, each
+// { mode, color? }. original = as uploaded; dark = the dark-theme file (dark only); invert; recolour
+// = one colour, keeping shape and transparency; backing = the original on a rounded backing colour.
+// Applied when shown; the files are never changed. Returns the cleaned value, or null if invalid.
+const LOGO_MODES = ['original', 'dark', 'invert', 'recolour', 'backing'];
+function cleanLogoDisplay(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const kind of ['full', 'icon']) {
+    if (v[kind] === undefined) continue;
+    if (!v[kind] || typeof v[kind] !== 'object') return null;
+    out[kind] = {};
+    for (const theme of ['light', 'dark']) {
+      const d = v[kind][theme];
+      if (d === undefined || d === null) continue;
+      if (typeof d !== 'object' || !LOGO_MODES.includes(d.mode) || (theme === 'light' && d.mode === 'dark')) return null;
+      if (d.color !== undefined && d.color !== null && !/^#[0-9a-fA-F]{6}$/.test(String(d.color))) return null;
+      out[kind][theme] = { mode: d.mode, ...((d.mode === 'recolour' || d.mode === 'backing') && d.color ? { color: String(d.color).toLowerCase() } : {}) };
+    }
+  }
+  return out;
+}
+
+// The logo set EEST and CAMS keep in step (latest change wins, on logos_updated_at).
+const LOGO_SYNC_KEYS = { full: 'logo_full_url', full_dark: 'logo_full_dark_url', icon: 'logo_url', icon_dark: 'logo_dark_url' };
+const clientLogosOut = r => ({
+  ...Object.fromEntries(Object.entries(LOGO_SYNC_KEYS).map(([k, col]) => [k, r[col] || null])),
+  display: r.logo_display || null,
+  updated_at: r.logos_updated_at ? new Date(r.logos_updated_at).toISOString() : null,
+});
+// Applies a logo set from EEST when it's newer than CAMS's. Returns true if applied.
+async function applyEestLogos(db, clientId, logos) {
+  if (!logos || typeof logos !== 'object') return false;
+  const at = logos.updated_at ? new Date(logos.updated_at) : null;
+  if (!at || Number.isNaN(at.getTime())) return false;
+  const body = Object.fromEntries(Object.entries(LOGO_SYNC_KEYS).map(([k, col]) => [col, logos[k] || null]));
+  if (invalidClientLogo(body)) return false;
+  const display = logos.display ? cleanLogoDisplay(logos.display) : null;
+  const r = await db.query(
+    `UPDATE clients SET logo_full_url=$2, logo_full_dark_url=$3, logo_url=$4, logo_dark_url=$5, logo_display=$6, logos_updated_at=$7
+     WHERE id=$1 AND (logos_updated_at IS NULL OR logos_updated_at < $7)`,
+    [clientId, body.logo_full_url, body.logo_full_dark_url, body.logo_url, body.logo_dark_url, display ? JSON.stringify(display) : null, at]);
+  return r.rowCount > 0;
 }
 
 app.post('/api/clients', authMiddleware, async (req, res) => {
@@ -3937,7 +4023,11 @@ app.post('/api/clients', authMiddleware, async (req, res) => {
   const badLogo = invalidClientLogo(req.body);
   if (badLogo) return res.status(400).json({ error: badLogo });
   try {
-    const result = await pool.query('INSERT INTO clients (name,email,phone,address,logo_url,logo_full_url,logo_keep_colours) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *', [name,email ?? null,phone,address,req.body.logo_url||null,req.body.logo_full_url||null,req.body.logo_keep_colours === true]);
+    const display = req.body.logo_display ? cleanLogoDisplay(req.body.logo_display) : null;
+    const anyLogo = LOGO_FIELDS.some(k => req.body[k]) || !!display;
+    const result = await pool.query(`INSERT INTO clients (name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,logos_updated_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,${anyLogo ? 'CURRENT_TIMESTAMP' : 'NULL'}) RETURNING *`,
+      [name,email ?? null,phone,address,req.body.logo_url||null,req.body.logo_full_url||null,req.body.logo_keep_colours === true,req.body.logo_dark_url||null,req.body.logo_full_dark_url||null,display ? JSON.stringify(display) : null]);
     await logActivity(1, req.user.username, 'Created', 'Client ' + name + ' added');
     queueEest('client', result.rows[0].id);
     res.json(result.rows[0]);
@@ -3962,6 +4052,10 @@ app.put('/api/clients/:name', authMiddleware, async (req, res) => {
     if (Object.prototype.hasOwnProperty.call(req.body, key)) { params.push(req.body[key] || null); sets.push(`${key}=$${params.length}`); }
   }
   if (Object.prototype.hasOwnProperty.call(req.body, 'logo_keep_colours')) { params.push(req.body.logo_keep_colours === true); sets.push(`logo_keep_colours=$${params.length}`); }
+  // INT-7: display per theme; any logo change is stamped and goes to EEST.
+  if (Object.prototype.hasOwnProperty.call(req.body, 'logo_display')) { const d = req.body.logo_display ? cleanLogoDisplay(req.body.logo_display) : null; params.push(d ? JSON.stringify(d) : null); sets.push(`logo_display=$${params.length}`); }
+  const logosChanged = [...LOGO_FIELDS, 'logo_display'].some(k => Object.prototype.hasOwnProperty.call(req.body, k));
+  if (logosChanged) sets.push('logos_updated_at=CURRENT_TIMESTAMP');
   if (renaming) { params.push(newName); sets.push(`name=$${params.length}`); }
   params.push(name);
   // A rename also moves SRs that store the client by name, in one transaction.
@@ -3977,6 +4071,7 @@ app.put('/api/clients/:name', authMiddleware, async (req, res) => {
     if (renaming) await db.query('UPDATE service_requests SET client=$1 WHERE client=$2', [newName, name]);
     await db.query('COMMIT');
     await logActivity(1, req.user.username, 'Updated', renaming ? `Client ${name} renamed to ${newName}` : 'Client ' + name + ' updated');
+    if (logosChanged) queueEest('client-logos', result.rows[0].id);
     res.json(result.rows[0]);
   } catch (err) {
     await db.query('ROLLBACK').catch(() => {});
@@ -5400,6 +5495,29 @@ const SR_MESSAGE_SCHEMA = [
     last_read_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (sr_id, user_id)
   )`,
+];
+
+// INT-7: dark-theme logo files, how each logo shows per theme, and when the logos last changed
+// (for the sync with EEST). Same statements as migrations/025_client_logo_display.sql. The
+// one-time move runs only when logo_display is first added, so existing clients look as before:
+// light = original; the full logo on dark = original when "keep colours" was ticked, otherwise
+// recoloured white (as the forced-white filter showed it; the repo has no -dark logo files);
+// icons on dark = original (they were never filtered).
+const CLIENT_LOGO_SCHEMA = [
+  'ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_dark_url TEXT',
+  'ALTER TABLE clients ADD COLUMN IF NOT EXISTS logo_full_dark_url TEXT',
+  'ALTER TABLE clients ADD COLUMN IF NOT EXISTS logos_updated_at TIMESTAMPTZ',
+  'ALTER TABLE clients ADD COLUMN IF NOT EXISTS logos_sent_eest BOOLEAN NOT NULL DEFAULT false',
+  `DO $$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'clients' AND column_name = 'logo_display') THEN
+      ALTER TABLE clients ADD COLUMN logo_display JSONB;
+      UPDATE clients SET logo_display = jsonb_build_object(
+        'full', jsonb_build_object('light', jsonb_build_object('mode', 'original'),
+          'dark', CASE WHEN COALESCE(logo_keep_colours, false) THEN jsonb_build_object('mode', 'original') ELSE jsonb_build_object('mode', 'recolour', 'color', '#ffffff') END),
+        'icon', jsonb_build_object('light', jsonb_build_object('mode', 'original'), 'dark', jsonb_build_object('mode', 'original')));
+    END IF;
+  END $$`,
 ];
 
 // R1: the Other equipment asset tab. Same statements as migrations/024_other_equipment.sql.
