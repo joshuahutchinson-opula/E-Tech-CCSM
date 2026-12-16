@@ -2576,7 +2576,7 @@ function chatListHtml(r) {
     return '<div class="msg' + (m.author_side === 'etech' ? ' mine' : '') + '">' +
       (m.asks_client ? '<div class="msg-ask"><i class="ti ti-help-circle" aria-hidden="true"></i> Question for the client</div>' : '') +
       '<div class="pre">' + esc(m.body) + '</div>' +
-      '<div class="msg-meta">' + esc(m.author_name) + ' · ' + (m.author_side === 'etech' ? 'E-Tech' : 'Client') + ' · ' + esc(fmtDateTime(m.created_at)) + '</div></div>';
+      '<div class="msg-meta">' + esc(m.author_name) + ' · ' + esc(m.author_side === 'etech' ? 'E-Tech' : (m.author_org || 'Client')) + ' · ' + esc(fmtDateTime(m.created_at)) + '</div></div>';
   }).join('');
 }
 function chatHtml(r) {

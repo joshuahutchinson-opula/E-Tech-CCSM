@@ -465,13 +465,44 @@ function notifyTechnicianAssigned(sr, tech, priority, token) {
 // the DB here at all.
 const PASSWORD_CHANGED = Symbol('password changed');
 
+// FEAT-008: a client user's name, "First Last"; the email only if a name is
+// somehow missing. Names are required when inviting and asked once of
+// existing users (name_required).
+const NAME_MAX = 80;
+function personName(u) {
+  const full = [u && u.first_name, u && u.last_name].map(s => String(s || '').trim()).filter(Boolean).join(' ');
+  return full || String((u && u.email) || '');
+}
+function nameRequired(u) {
+  return !!u && (u.role === 'client_admin' || u.role === 'client_user') && !(String(u.first_name || '').trim() && String(u.last_name || '').trim());
+}
+// { first_name, last_name } from a request body, or an error message.
+function readPersonName(body) {
+  const first = typeof body?.first_name === 'string' ? body.first_name.trim() : '';
+  const last = typeof body?.last_name === 'string' ? body.last_name.trim() : '';
+  if (!first || !last) return { error: 'First and last name are required' };
+  if (first.length > NAME_MAX || last.length > NAME_MAX) return { error: `Names can be up to ${NAME_MAX} characters` };
+  return { first_name: first, last_name: last };
+}
+// The name of the CAMS user with this email, or a name made from the email.
+async function nameForEmail(email) {
+  if (!email) return '';
+  try {
+    const u = (await pool.query('SELECT email, first_name, last_name FROM users WHERE LOWER(email)=LOWER($1)', [email])).rows[0];
+    if (u && String(u.first_name || '').trim()) return personName(u);
+  } catch (err) { /* fall back below */ }
+  return nameFromEmail(email);
+}
+
 async function loadFreshUserPermissions(decoded) {
-  const result = await pool.query('SELECT id,email,client_id,role,status,password_changed_at FROM users WHERE id=$1', [decoded.id]);
+  const result = await pool.query('SELECT id,email,client_id,role,status,password_changed_at,first_name,last_name FROM users WHERE id=$1', [decoded.id]);
   const u = result.rows[0];
   if (!u || u.status !== 'active') return null;
   // A password reset signs out every session issued before it.
   if (u.password_changed_at && (decoded.iat || 0) * 1000 < new Date(u.password_changed_at).getTime()) return PASSWORD_CHANGED;
-  const user = { id: u.id, username: u.email, email: u.email, client_id: u.client_id, role: u.role };
+  // username stays the email (SR ownership and logs match on it); name is
+  // what's shown wherever the person appears (FEAT-008).
+  const user = { id: u.id, username: u.email, email: u.email, client_id: u.client_id, role: u.role, first_name: u.first_name || '', last_name: u.last_name || '', name: personName(u) };
   if (u.role === 'client_user') {
     const zoneRows = await pool.query('SELECT z.name FROM user_zone_access uza JOIN zones z ON z.id=uza.zone_id WHERE uza.user_id=$1', [u.id]);
     user.zones = zoneRows.rows.map(r => r.name);
@@ -635,7 +666,7 @@ app.post('/api/auth/login', loginRateLimit, async (req, res) => {
           const token = jwt.sign({ id: u.id, role: u.role }, process.env.JWT_SECRET, { expiresIn: '42d' });
           const clientName = await getClientNameById(u.client_id);
           await logActivity(u.client_id, u.email, 'Login', `${u.role === 'client_admin' ? 'Client admin' : 'Client user'} logged in`);
-          return res.json({ token, onboarding_required: onboardingRequired(u), user: { id: u.id, username: u.email, email: u.email, client_id: u.client_id, client_name: clientName, role: u.role, photo_url: null } });
+          return res.json({ token, onboarding_required: onboardingRequired(u), name_required: nameRequired(u), user: { id: u.id, username: u.email, email: u.email, first_name: u.first_name || '', last_name: u.last_name || '', name: personName(u), client_id: u.client_id, client_name: clientName, role: u.role, photo_url: null } });
         }
       }
     } catch (err) {
@@ -1824,7 +1855,7 @@ const EEST_SENDERS = {
     const a = (await pool.query('SELECT a.*, c.eest_client_id FROM client_attention_actions a JOIN clients c ON c.id = a.client_id WHERE a.id=$1', [ref])).rows[0];
     if (!a || a.kind === 'maintenance') return;
     const d = a.detail || {};
-    const user = { name: nameFromEmail(a.user_email || ''), email: a.user_email || '' };
+    const user = { name: await nameForEmail(a.user_email || ''), email: a.user_email || '' };
     if (a.kind === 'quote') {
       await callEest('POST', '/renewals/quote-request', { cams_client_id: a.client_id, items: d.items || [], user });
       return;
@@ -2273,6 +2304,10 @@ app.post('/api/integrations/eest/assets/serviced', eestAuth, async (req, res) =>
 // works as normal.
 const portalProjectCache = new Map(); // eest client id -> { at, data }
 const PORTAL_CACHE_MS = 60 * 1000;
+// "Jane Brown (jane@kftl.com)" for emails to E-Tech (FEAT-008).
+function clientFrom(req) {
+  return req.user.name && req.user.name !== req.user.email ? `${req.user.name} (${req.user.email})` : req.user.email;
+}
 function portalClientOnly(req, res) {
   if (req.user.role === 'client_admin' || req.user.role === 'client_user') return true;
   res.status(403).json({ error: 'Client logins only' });
@@ -2379,10 +2414,10 @@ app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMid
     if (!c) return;
     const demoProject = c.portal_demo && ((await portalProjects(req)).projects || []).some(p => p.id === req.params.id && p.isDemo);
     await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/change-orders/${encodeURIComponent(req.params.coId)}/decision${portalDemoQuery(c)}`,
-      { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, user: { name: nameFromEmail(req.user.email), email: req.user.email } });
+      { decision: b.decision, signerName: b.signerName, signature: b.signature, note: b.note, user: { name: req.user.name || nameFromEmail(req.user.email), email: req.user.email } });
     clearPortalCache(c.eest_client_id);
     // Nothing is logged for a demo project.
-    if (!demoProject) await logActivity(req.user.client_id, req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
+    if (!demoProject) await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (EEST project)`);
     res.json({ success: true });
   } catch (err) { portalEestError(res, err); }
 });
@@ -2421,7 +2456,7 @@ app.get('/api/client-portal/overview', authMiddleware, async (req, res) => {
     const due = filterByZoneAccess((await pool.query(`SELECT zone, next_service_due FROM (${union}) s ORDER BY next_service_due`, [clientId])).rows, req)[0];
     const renewals = await attentionRenewals(req, items);
     res.json({
-      client_name: client.name || '', sites: zones.length, first_name: nameFromEmail(req.user.email).split(' ')[0],
+      client_name: client.name || '', sites: zones.length, first_name: req.user.first_name || nameFromEmail(req.user.email).split(' ')[0],
       expiring: { warranties: expiring.filter(i => i.label !== 'MSA expires').length, msas: expiring.filter(i => i.label === 'MSA expires').length, groups: [...groups.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 20) },
       next_service_due: due ? { date: exportDate(due.next_service_due), zone: due.zone || '' } : null,
       // Needs your attention (FEAT-006): renewals to quote and overdue maintenance to book.
@@ -2543,7 +2578,7 @@ app.post('/api/client-portal/visits/:taskId/answer', authMiddleware, async (req,
     res.json({ success: true, answer: { status, date: answer === 'suggest' ? date : null } });
     emailSupportAbout(`[CAMS] ${status === 'confirmed' ? 'Visit confirmed' : 'New date requested'}: ${v.site} · ${attentionDay(v.dueDate)}`,
       status === 'confirmed' ? 'Maintenance visit confirmed' : 'Client asked to move a maintenance visit',
-      [['Site', v.site], ['Booked for', attentionDay(v.dueDate)], ...(status === 'suggested' ? [['Suggested date', attentionDay(date)]] : []), ['Note', note], ['From', req.user.email]])
+      [['Site', v.site], ['Booked for', attentionDay(v.dueDate)], ...(status === 'suggested' ? [['Suggested date', attentionDay(date)]] : []), ['Note', note], ['From', clientFrom(req)]])
       .catch(err => console.error('Visit answer email failed:', err.message));
   } catch (err) { portalEestError(res, err); }
 });
@@ -2586,7 +2621,7 @@ app.post('/api/client-portal/renewals/quote', authMiddleware, async (req, res) =
     res.json({ success: true });
     const client = (await pool.query('SELECT name FROM clients WHERE id=$1', [req.user.client_id])).rows[0] || {};
     emailSupportAbout(`[CAMS] Renewal quote requested: ${client.name || ''} · ${what}`, 'Client requested a renewal quote',
-      [['Client', client.name], ['Expiring', what], ['Items', g.items.map(i => i.name).join(', ')], ['From', req.user.email]])
+      [['Client', client.name], ['Expiring', what], ['Items', g.items.map(i => i.name).join(', ')], ['From', clientFrom(req)]])
       .catch(err => console.error('Quote request email failed:', err.message));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -2603,17 +2638,17 @@ app.post('/api/client-portal/maintenance/book', authMiddleware, async (req, res)
     const client = (await pool.query('SELECT id, name FROM clients WHERE id=$1', [req.user.client_id])).rows[0];
     const srId = await newSrId();
     const site = g.site || 'Unassigned';
-    const body = `Requested from the CAMS client dashboard by ${req.user.email}.\n\n${g.count} device${g.count === 1 ? ' is' : 's are'} past the Next Service Due date at ${site}:\n` + g.devices.map(n => `• ${n}`).join('\n');
+    const body = `Requested from the CAMS client dashboard by ${clientFrom(req)}.\n\n${g.count} device${g.count === 1 ? ' is' : 's are'} past the Next Service Due date at ${site}:\n` + g.devices.map(n => `• ${n}`).join('\n');
     const sr = (await pool.query(
       `INSERT INTO service_requests (client_id,sr_id,subject,client,site,category,priority,assigned_to,body,received,created_by,related_hardware) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
       [client.id, srId, 'Maintenance visit requested', client.name, g.site, 'Other', 'Medium', 'Unassigned', body, jamaicaToday(), req.user.email, '[]'])).rows[0];
-    await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [sr.id, new Date().toLocaleTimeString(), `Created by ${req.user.email} (Book a visit)`]);
+    await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [sr.id, new Date().toLocaleTimeString(), `Created by ${req.user.name || req.user.email} (Book a visit)`]);
     await recordAttention(req, 'maintenance', g.site, { sr: sr.id, count: g.count });
     await logActivity(client.id, req.user.email, 'Created', `SR ${srId} created: maintenance visit requested for ${site} (${g.count} overdue device${g.count === 1 ? '' : 's'})`);
     notifyEest(sr);
     res.json({ success: true, sr_id: srId });
     emailSupportAbout(`[CAMS] New SR: ${srId} — Maintenance visit requested`, `Maintenance visit requested: ${srId}`,
-      [['Client', client.name], ['Site', site], ['Overdue devices', String(g.count)], ['Devices', g.devices.join(', ')], ['From', req.user.email]])
+      [['Client', client.name], ['Site', site], ['Overdue devices', String(g.count)], ['Devices', g.devices.join(', ')], ['From', clientFrom(req)]])
       .catch(err => console.error('Maintenance booking email failed:', err.message));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -3142,7 +3177,8 @@ async function srForMessages(req, id) {
   if (isClientAccount(req)) return clientCanSeeSr(req, sr) && (!isDemoSr(sr) || await portalDemoOn(sr.client_id)) ? sr : null;
   return isEtechStaff(req) ? sr : null;
 }
-const srMessageOut = m => ({ id: m.id, sr_id: m.sr_id, author_name: m.author_name, author_side: m.author_side, body: m.body, asks_client: m.asks_client, created_at: m.created_at });
+// author_org: the client's name on client messages, shown as "Jane Brown · KFTL" (FEAT-008).
+const srMessageOut = (m, sr) => ({ id: m.id, sr_id: m.sr_id, author_name: m.author_name, author_side: m.author_side, author_org: m.author_side === 'client' ? ((sr && sr.client) || '') : 'E-Tech', body: m.body, asks_client: m.asks_client, created_at: m.created_at });
 async function markSrRead(srId, reader) {
   await pool.query(`INSERT INTO sr_message_reads (sr_id, user_id, last_read_id, last_read_at)
       SELECT $1, $2, COALESCE(MAX(id), 0), CURRENT_TIMESTAMP FROM sr_messages WHERE sr_id = $1
@@ -3213,7 +3249,7 @@ app.get('/api/service-requests/:id/messages', authMiddleware, async (req, res) =
     if (!sr) return res.status(404).json({ error: 'Service request not found' });
     const rows = (await pool.query('SELECT * FROM sr_messages WHERE sr_id=$1 ORDER BY id', [sr.id])).rows;
     await markSrRead(sr.id, srReaderKey(req));
-    res.json({ messages: rows.map(srMessageOut), status: sr.status });
+    res.json({ messages: rows.map(m => srMessageOut(m, sr)), status: sr.status });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -3227,7 +3263,7 @@ app.post('/api/service-requests/:id/messages', authMiddleware, async (req, res) 
     const sr = await srForMessages(req, req.params.id);
     if (!sr) return res.status(404).json({ error: 'Service request not found' });
     const fromClient = isClientAccount(req);
-    const name = fromClient ? (req.user.email || 'Client') : (req.user.username || 'E-Tech');
+    const name = fromClient ? (req.user.name || req.user.email || 'Client') : (req.user.username || 'E-Tech');
     const open = !['Resolved', 'Retracted'].includes(sr.status);
     const asks = !fromClient && open && req.body.waiting_on_client === true;
     const reader = srReaderKey(req);
@@ -3247,7 +3283,7 @@ app.post('/api/service-requests/:id/messages', authMiddleware, async (req, res) 
       queueEest('sr-message', msg.id);
     }
     if (status !== sr.status) notifyEest({ ...sr, status });
-    res.json({ message: srMessageOut(msg), status });
+    res.json({ message: srMessageOut(msg, sr), status });
     emailSrMessage({ ...sr, status }, msg).catch(err => console.error('SR message email failed:', err.message));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -3410,7 +3446,21 @@ app.get('/api/my-client', authMiddleware, async (req, res) => {
     if (!result.rows[0]) return res.status(404).json({ error: 'Client not found' });
     // The dashboard checks this on every load to decide on the walkthrough.
     const me = await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
-    res.json({ ...result.rows[0], onboarding_required: onboardingRequired(me.rows[0] || req.user) });
+    res.json({ ...result.rows[0], onboarding_required: onboardingRequired(me.rows[0] || req.user), name_required: nameRequired(me.rows[0]) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- "What's your name?" (FEAT-008) ----
+// Asked once of client users who have no name yet, before the dashboard.
+app.put('/api/me/name', authMiddleware, async (req, res) => {
+  if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const named = readPersonName(req.body);
+  if (named.error) return res.status(400).json({ error: named.error });
+  try {
+    await pool.query('UPDATE users SET first_name=$1,last_name=$2 WHERE id=$3', [named.first_name, named.last_name, req.user.id]);
+    await logActivity(req.user.client_id, req.user.email, 'Updated', 'Added their name');
+    res.json({ success: true, first_name: named.first_name, last_name: named.last_name, name: named.first_name + ' ' + named.last_name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -3805,7 +3855,7 @@ app.get('/api/auth/invite/:token', inviteRateLimit, async (req, res) => {
   const tokenHash = crypto.createHash('sha256').update(req.params.token).digest('hex');
   try {
     const result = await pool.query(
-      `SELECT i.email, i.role, i.expires_at, i.used_at, c.name AS client_name
+      `SELECT i.email, i.role, i.expires_at, i.used_at, i.first_name, i.last_name, c.name AS client_name
        FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.token_hash=$1`,
       [tokenHash]
     );
@@ -3813,7 +3863,7 @@ app.get('/api/auth/invite/:token', inviteRateLimit, async (req, res) => {
     if (!invite) return res.status(404).json({ error: 'Invite not found' });
     if (invite.used_at) return res.status(410).json({ error: 'This invite has already been used' });
     if (new Date(invite.expires_at) < new Date()) return res.status(410).json({ error: 'This invite has expired' });
-    res.json({ email: invite.email, role: invite.role, client_name: invite.client_name });
+    res.json({ email: invite.email, role: invite.role, client_name: invite.client_name, first_name: invite.first_name || '', last_name: invite.last_name || '' });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -3829,16 +3879,19 @@ app.post('/api/auth/invite/:token/accept', inviteRateLimit, async (req, res) => 
     if (invite.used_at) return res.status(410).json({ error: 'This invite has already been used' });
     if (new Date(invite.expires_at) < new Date()) return res.status(410).json({ error: 'This invite has expired' });
 
+    // The name the invite was sent with, as corrected on the accept page.
+    const named = readPersonName({ first_name: req.body.first_name ?? invite.first_name ?? '', last_name: req.body.last_name ?? invite.last_name ?? '' });
+    if (named.error) return res.status(400).json({ error: named.error });
     const passwordHash = await bcrypt.hash(password, 12);
     const existing = await pool.query('SELECT id FROM users WHERE email=$1', [invite.email]);
     let userId;
     if (existing.rows[0]) {
       userId = existing.rows[0].id;
-      await pool.query('UPDATE users SET password_hash=$1,status=$2,role=$3,client_id=$4 WHERE id=$5', [passwordHash, 'active', invite.role, invite.client_id, userId]);
+      await pool.query('UPDATE users SET password_hash=$1,status=$2,role=$3,client_id=$4,first_name=$6,last_name=$7 WHERE id=$5', [passwordHash, 'active', invite.role, invite.client_id, userId, named.first_name, named.last_name]);
     } else {
       const inserted = await pool.query(
-        'INSERT INTO users (client_id,email,password_hash,role,invited_by,status) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
-        [invite.client_id, invite.email, passwordHash, invite.role, invite.invited_by, 'active']
+        'INSERT INTO users (client_id,email,password_hash,role,invited_by,status,first_name,last_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
+        [invite.client_id, invite.email, passwordHash, invite.role, invite.invited_by, 'active', named.first_name, named.last_name]
       );
       userId = inserted.rows[0].id;
     }
@@ -3848,12 +3901,12 @@ app.post('/api/auth/invite/:token/accept', inviteRateLimit, async (req, res) => 
       }
     }
     await pool.query('UPDATE invites SET used_at=CURRENT_TIMESTAMP WHERE id=$1', [invite.id]);
-    await logActivity(invite.client_id, invite.email, 'Account activated', `${invite.role === 'client_admin' ? 'Client admin' : 'Client user'} account activated from invite`);
+    await logActivity(invite.client_id, named.first_name + ' ' + named.last_name, 'Account activated', `${invite.role === 'client_admin' ? 'Client admin' : 'Client user'} account activated from invite`);
 
     const token = jwt.sign({ id: userId, role: invite.role }, process.env.JWT_SECRET, { expiresIn: '42d' });
     const clientName = await getClientNameById(invite.client_id);
     const activated = await pool.query('SELECT * FROM users WHERE id=$1', [userId]);
-    res.json({ token, onboarding_required: onboardingRequired(activated.rows[0]), user: { id: userId, username: invite.email, email: invite.email, client_id: invite.client_id, client_name: clientName, role: invite.role, photo_url: null } });
+    res.json({ token, onboarding_required: onboardingRequired(activated.rows[0]), name_required: false, user: { id: userId, username: invite.email, email: invite.email, first_name: named.first_name, last_name: named.last_name, name: named.first_name + ' ' + named.last_name, client_id: invite.client_id, client_name: clientName, role: invite.role, photo_url: null } });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -3970,7 +4023,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json([]);
   try {
     const users = await pool.query(
-      `SELECT u.id,u.email,u.role,u.status,u.created_at,u.onboarded_at,u.client_id,c.name AS client_name,
+      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.onboarded_at,u.client_id,c.name AS client_name,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
        FROM users u
        JOIN clients c ON c.id = u.client_id
@@ -3979,7 +4032,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
        GROUP BY u.id, c.name ORDER BY c.name, u.email`
     );
     const invites = await pool.query(
-      `SELECT i.id,i.email,i.role,i.client_id,c.name AS client_name,i.expires_at,i.created_at
+      `SELECT i.id,i.email,i.first_name,i.last_name,i.role,i.client_id,c.name AS client_name,i.expires_at,i.created_at
        FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.used_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP ORDER BY c.name, i.email`
     );
     res.json({ users: users.rows, invites: invites.rows });
@@ -3993,17 +4046,19 @@ app.post('/api/users/invite', authMiddleware, async (req, res) => {
   if (!email || !client_id || !['client_admin', 'client_user'].includes(role)) {
     return res.status(400).json({ error: 'email, client_id, and role (client_admin|client_user) required' });
   }
+  const named = readPersonName(req.body);
+  if (named.error) return res.status(400).json({ error: named.error });
   try {
     const client = await pool.query('SELECT name FROM clients WHERE id=$1', [client_id]);
     if (!client.rows[0]) return res.status(404).json({ error: 'Client not found' });
     const { token, tokenHash } = generateInviteToken();
     const expiresAt = new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
     await pool.query(
-      'INSERT INTO invites (email,client_id,role,invited_by,token_hash,expires_at) VALUES ($1,$2,$3,$4,$5,$6)',
-      [email.toLowerCase(), client_id, role, req.user.username, tokenHash, expiresAt]
+      'INSERT INTO invites (email,client_id,role,invited_by,token_hash,expires_at,first_name,last_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [email.toLowerCase(), client_id, role, req.user.username, tokenHash, expiresAt, named.first_name, named.last_name]
     );
     await sendInviteEmail(email, token, client.rows[0].name, role);
-    await logActivity(client_id, req.user.username, 'Invited', `Invited ${email} as ${role} for ${client.rows[0].name}`);
+    await logActivity(client_id, req.user.username, 'Invited', `Invited ${named.first_name} ${named.last_name} (${email}) as ${role} for ${client.rows[0].name}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4050,7 +4105,7 @@ app.get('/api/my-team', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json({ users: [], invites: [] });
   try {
     const users = await pool.query(
-      `SELECT u.id,u.email,u.role,u.status,u.created_at,
+      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
        FROM users u
        LEFT JOIN user_zone_access uza ON uza.user_id = u.id
@@ -4059,7 +4114,7 @@ app.get('/api/my-team', authMiddleware, async (req, res) => {
       [req.user.client_id]
     );
     const invites = await pool.query(
-      `SELECT i.id,i.email,i.role,i.expires_at,i.created_at,
+      `SELECT i.id,i.email,i.first_name,i.last_name,i.role,i.expires_at,i.created_at,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
        FROM invites i
        LEFT JOIN zones z ON z.id = ANY(i.zone_ids)
@@ -4075,16 +4130,18 @@ app.post('/api/my-team/invite', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { email, zone_ids } = req.body;
   if (!email) return res.status(400).json({ error: 'email required' });
+  const named = readPersonName(req.body);
+  if (named.error) return res.status(400).json({ error: named.error });
   try {
     const { token, tokenHash } = generateInviteToken();
     const expiresAt = new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
     await pool.query(
-      'INSERT INTO invites (email,client_id,role,invited_by,token_hash,zone_ids,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-      [email.toLowerCase(), req.user.client_id, 'client_user', req.user.username, tokenHash, zone_ids || [], expiresAt]
+      'INSERT INTO invites (email,client_id,role,invited_by,token_hash,zone_ids,expires_at,first_name,last_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      [email.toLowerCase(), req.user.client_id, 'client_user', req.user.username, tokenHash, zone_ids || [], expiresAt, named.first_name, named.last_name]
     );
     const clientName = await getClientNameById(req.user.client_id);
     await sendInviteEmail(email, token, clientName, 'client_user');
-    await logActivity(req.user.client_id, req.user.username, 'Invited', `Invited ${email} to the team`);
+    await logActivity(req.user.client_id, req.user.username, 'Invited', `Invited ${named.first_name} ${named.last_name} (${email}) to the team`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4108,6 +4165,21 @@ app.put('/api/my-team/:userId/zones', authMiddleware, async (req, res) => {
     }
     const logClientId = req.user.role === 'admin' ? target.rows[0].client_id : req.user.client_id;
     await logActivity(logClientId, req.user.username, 'Updated', `Zone access updated for ${target.rows[0].email}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// FEAT-008: correct a team member's name (client admins, own client; E-Tech admins, any client user).
+app.put('/api/my-team/:userId/name', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'admin' && req.user.role !== 'client_admin') return res.status(403).json({ error: 'Not authorized' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const named = readPersonName(req.body);
+  if (named.error) return res.status(400).json({ error: named.error });
+  try {
+    const target = (await pool.query('SELECT email,client_id,first_name,last_name FROM users WHERE id=$1', [req.params.userId])).rows[0];
+    if (!target || (req.user.role === 'client_admin' && target.client_id !== req.user.client_id)) return res.status(404).json({ error: 'User not found' });
+    await pool.query('UPDATE users SET first_name=$1,last_name=$2 WHERE id=$3', [named.first_name, named.last_name, req.params.userId]);
+    await logActivity(target.client_id, req.user.username, 'Updated', `Name for ${target.email} set to ${named.first_name} ${named.last_name}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4153,6 +4225,8 @@ app.delete('/api/my-team/invites/:id', authMiddleware, async (req, res) => {
 // ACTIVITY LOG
 // ============================================================
 
+// A client user's entries (logged by email) show their name (FEAT-008).
+const ACTIVITY_COLS = `a.id,a.client_id,COALESCE((SELECT NULLIF(TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')), '') FROM users u WHERE LOWER(u.email) = LOWER(a.username) LIMIT 1), a.username) AS username,a.action,a.detail,a.created_at`;
 app.get('/api/activity-log', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json([]);
   try {
@@ -4160,8 +4234,8 @@ app.get('/api/activity-log', authMiddleware, async (req, res) => {
     const clientId = req.user.role === 'admin' ? null : req.user.client_id;
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const query = clientId ? 
-      'SELECT id,client_id,username,action,detail,created_at FROM activity_log WHERE client_id=$1 AND created_at >= $2 ORDER BY created_at DESC LIMIT $3' : 
-      'SELECT id,client_id,username,action,detail,created_at FROM activity_log WHERE created_at >= $1 ORDER BY created_at DESC LIMIT $2';
+      `SELECT ${ACTIVITY_COLS} FROM activity_log a WHERE a.client_id=$1 AND a.created_at >= $2 ORDER BY a.created_at DESC LIMIT $3` :
+      `SELECT ${ACTIVITY_COLS} FROM activity_log a WHERE a.created_at >= $1 ORDER BY a.created_at DESC LIMIT $2`;
     const params = clientId ? [clientId, twentyFourHoursAgo, limit] : [twentyFourHoursAgo, limit];
     const result = await pool.query(query, params);
     res.json(result.rows);
@@ -4684,6 +4758,11 @@ const PASSWORD_RESET_SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS password_resets_user_idx ON password_resets (user_id)`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP`,
+  // FEAT-008: names for client users (and the name an invite was sent with).
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name TEXT`,
+  `ALTER TABLE invites ADD COLUMN IF NOT EXISTS first_name TEXT`,
+  `ALTER TABLE invites ADD COLUMN IF NOT EXISTS last_name TEXT`,
 ];
 
 const EXPIRY_ALERT_SCHEMA = [

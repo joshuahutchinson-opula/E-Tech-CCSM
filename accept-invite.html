@@ -55,6 +55,8 @@ async function init(){
     const roleLabel = data.role === 'client_admin' ? 'Client Admin' : 'Client User';
     content.innerHTML = `
       <div class="invite-info">You're setting up access for <b>${esc(data.email)}</b><br>${esc(data.client_name)} — ${roleLabel}</div>
+      <div class="field"><label>First name</label><input type="text" id="first" maxlength="80" autocomplete="given-name" value="${esc(data.first_name)}"></div>
+      <div class="field"><label>Last name</label><input type="text" id="last" maxlength="80" autocomplete="family-name" value="${esc(data.last_name)}"></div>
       <div class="field"><label>Password</label><input type="password" id="pw" placeholder="At least 8 characters"></div>
       <div class="field"><label>Confirm Password</label><input type="password" id="pw2" placeholder="Re-enter your password"></div>
       <button id="submit-btn" onclick="acceptInvite()">Activate Account</button>
@@ -70,7 +72,10 @@ async function acceptInvite(){
   const pw2 = document.getElementById('pw2').value;
   const errEl = document.getElementById('err-msg');
   const btn = document.getElementById('submit-btn');
+  const first = document.getElementById('first').value.trim();
+  const last = document.getElementById('last').value.trim();
   errEl.style.display = 'none';
+  if(!first || !last){ errEl.textContent = 'Please enter your first and last name.'; errEl.style.display = 'block'; return; }
   if(pw.length < 8){ errEl.textContent = 'Password must be at least 8 characters.'; errEl.style.display = 'block'; return; }
   if(pw !== pw2){ errEl.textContent = 'Passwords do not match.'; errEl.style.display = 'block'; return; }
   btn.disabled = true; btn.textContent = 'Activating…';
@@ -78,7 +83,7 @@ async function acceptInvite(){
     const res = await fetch(`${API_URL}/api/auth/invite/${encodeURIComponent(token)}/accept`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: pw })
+      body: JSON.stringify({ password: pw, first_name: first, last_name: last })
     });
     const data = await res.json();
     if(!res.ok) throw new Error(data.error || 'Could not activate account.');
