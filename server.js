@@ -203,6 +203,10 @@ pool.connect((err, client, release) => {
       .then(() => { console.log('✅ Client SLA columns ready'); return Promise.all([queueServiceDueIfNeeded(), queueRenewalsIfNeeded()]); })
       .then(() => runEestOutbox())
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
+    // R1: the Other equipment asset tab (also in migrations/024).
+    runSchema(OTHER_EQUIPMENT_SCHEMA)
+      .then(() => console.log('✅ Other equipment table ready'))
+      .catch(e => console.error('❌ Could not create the other equipment table:', e.message));
     // Service request chat (also in migrations/017).
     runSchema(SR_MESSAGE_SCHEMA)
       .then(() => console.log('✅ SR message tables ready'))
@@ -659,7 +663,7 @@ function filterByZoneAccess(rows, req) {
 // stays E-Tech-staff-only. The asset must belong to their client, and a
 // client_user may only touch assets in the zone(s) assigned to them.
 // Admin and technician requests pass through untouched.
-const CLIENT_EDITABLE_ASSET_TABLES = ['cameras', 'doors', 'servers', 'storage', 'switches', 'intrusion', 'stations', 'monitors'];
+const CLIENT_EDITABLE_ASSET_TABLES = ['cameras', 'doors', 'servers', 'storage', 'switches', 'intrusion', 'stations', 'monitors', 'other_equipment'];
 
 async function blockAssetEdit(req, res, next) {
   if (req.user.role !== 'client_admin' && req.user.role !== 'client_user') return next();
@@ -1194,6 +1198,28 @@ app.post('/api/import/monitors', authMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message, imported }); }
 });
 
+// R1: Other equipment (UPS, intercoms, patch panels, racks and anything else
+// with no asset type of its own). No status or service due: the columns are
+// name, type, make, model, serial, IP, MAC, warranty expiry and comments.
+app.post('/api/import/other_equipment', authMiddleware, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  const items = req.body;
+  let imported = 0;
+  try {
+    const clientIds = await validateImportClients(items, res);
+    if (!clientIds) return;
+    for (const [idx, e] of items.entries()) {
+      await pool.query(`INSERT INTO other_equipment (client_id,name,zone,type,make,model,serial,ip_address,mac_address,warranty_expiry,comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [clientIds[idx], e.name||'', e.zone||'', e.type||'', e.make||'', e.model||'', e.serial||'', e.ip_address||'', formatMac(e.mac_address||e.mac||''), parseExpiryDate(e.warranty_expiry)||null, e.comments||'']);
+      imported++;
+    }
+    const { clientIdForLog, clientLabel } = await describeClientsForLog(items);
+    await logActivity(clientIdForLog, req.user.username, 'Import', 'Imported ' + imported + ' item' + (imported === 1 ? '' : 's') + ' of other equipment' + clientLabel);
+    res.json({ success: true, imported });
+  } catch (err) { res.status(500).json({ error: err.message, imported }); }
+});
+
 app.post('/api/import/intrusion', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
@@ -1483,6 +1509,7 @@ const EXPORT_TYPES = {
   intrusion: { table: 'intrusion', order: 'zone,name', zoned: true, columns: ['name','zone','status','module','sensor_type','ip_address','warranty_expiry','comments','next_service_due'] },
   stations: { table: 'stations', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','apps','ip_address','install_date','warranty_expiry','next_service_due'] },
   monitors: { table: 'monitors', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','size','install_date','warranty_expiry','next_service_due'] },
+  other_equipment: { table: 'other_equipment', order: 'zone,name', zoned: true, file: 'other-equipment', columns: ['name','zone','type','make','model','serial','ip_address','mac_address','warranty_expiry','comments'] },
   software: { table: 'software', order: 'name', zoned: false, columns: ['name','vendor','version','license_type','status','msa_start','msa_expires','comments'],
     // Shown as MSA Start / MSA Expires; the columns are still expiry_date / warranty_expiry.
     source: { msa_start: 'expiry_date', msa_expires: 'warranty_expiry' } },
@@ -1892,7 +1919,7 @@ async function renameZone(clientId, zoneId, oldName, newName, who) {
     await db.query('BEGIN');
     if ((await db.query('SELECT 1 FROM zones WHERE client_id=$1 AND name=$2 AND id<>$3', [clientId, newName, zoneId])).rowCount) throw Object.assign(new Error(`Zone ${newName} already exists`), { status: 409 });
     await db.query('UPDATE zones SET name=$1 WHERE id=$2', [newName, zoneId]);
-    for (const t of EEST_ZONE_TABLES) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [newName, clientId, oldName]);
+    for (const t of [...EEST_ZONE_TABLES, 'other_equipment']) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [newName, clientId, oldName]);
     await db.query('COMMIT');
   } catch (err) { await db.query('ROLLBACK').catch(() => {}); throw err; } finally { db.release(); }
   await logActivity(clientId, who, 'Updated', `Zone ${oldName} renamed to ${newName}`);
@@ -2069,9 +2096,11 @@ const EEST_ASSET_COLUMNS = {
   stations: ['name', 'make', 'model', 'ip_address', 'install_date', 'warranty_expiry'],
   monitors: ['name', 'make', 'model', 'install_date', 'warranty_expiry'],
   software: ['name', 'vendor', 'version', 'warranty_expiry', 'comments'],
+  // R1: UPS, intercoms, patch panels, racks and other devices with no type of their own.
+  other_equipment: ['name', 'type', 'make', 'model', 'serial', 'ip_address', 'mac_address', 'warranty_expiry', 'comments'],
 };
 const EEST_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'install_date', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry']);
-const EEST_ASSET_LABEL = { cameras: 'Camera', doors: 'Door', servers: 'Server', storage: 'Storage device', switches: 'Switch', intrusion: 'Intrusion device', stations: 'Station', monitors: 'Monitor', software: 'Software' };
+const EEST_ASSET_LABEL = { cameras: 'Camera', doors: 'Door', servers: 'Server', storage: 'Storage device', switches: 'Switch', intrusion: 'Intrusion device', stations: 'Station', monitors: 'Monitor', software: 'Software', other_equipment: 'Equipment' };
 
 function eestValue(col, v) {
   if (v === undefined || v === null) return '';
@@ -2114,10 +2143,12 @@ async function upsertEestDevice(d, who) {
   const existing = (await pool.query(`SELECT * FROM ${type} WHERE eest_device_id=$1`, [eestId])).rows[0];
   let assetId, created = false, changed = [];
   if (!existing) {
-    const insertCols = ['eest_device_id', 'status'], params = [eestId, 'Online'];
+    // Other equipment has no status or service due.
+    const plain = type === 'other_equipment';
+    const insertCols = plain ? ['eest_device_id'] : ['eest_device_id', 'status'], params = plain ? [eestId] : [eestId, 'Online'];
     for (const [c, v] of Object.entries(values)) { if (v === '') continue; insertCols.push(c); params.push(c === 'client_id' ? clientId : v); }
     let sql = `INSERT INTO ${type} (${insertCols.join(',')}) VALUES (${insertCols.map((_, i) => '$' + (i + 1)).join(',')}`;
-    if (type !== 'software') {
+    if (type !== 'software' && !plain) {
       // Next Service Due = install date + the client's maintenance interval
       // (3 months, or its SLA's); from today without an install date.
       insertCols.push('next_service_due'); params.push(installedOn, clientId);
@@ -4152,7 +4183,7 @@ app.get('/api/zones/discover', authMiddleware, async (req, res) => {
   const clientId = req.user.role === 'admin' ? req.query.client_id : req.user.client_id;
   if (!clientId) return res.status(400).json({ error: 'client_id required' });
   try {
-    const tables = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors'];
+    const tables = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors', 'other_equipment'];
     const unionQuery = tables.map(t => `SELECT DISTINCT zone FROM ${t} WHERE client_id=$1 AND zone IS NOT NULL AND zone <> ''`).join(' UNION ');
     const result = await pool.query(unionQuery, [clientId]);
     res.json(result.rows.map(r => r.zone).sort());
@@ -5037,6 +5068,44 @@ app.put('/api/monitors/:id', authMiddleware, blockAssetEdit, readNextServiceDue,
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// R1: Other equipment, seen by the same roles as every other asset tab.
+app.get('/api/other_equipment', authMiddleware, async (req, res) => {
+  if (!dbConnected) return res.json([]);
+  try {
+    const clientId = req.user.role === 'admin' ? null : req.user.client_id;
+    const query = clientId ? 'SELECT * FROM other_equipment WHERE client_id=$1 ORDER BY zone,name' : 'SELECT * FROM other_equipment ORDER BY zone,name';
+    const result = await pool.query(query, clientId ? [clientId] : []);
+    res.json(filterByZoneAccess(result.rows, req).map(r => ({ ...r, warranty_expiry: exportDate(r.warranty_expiry) || null })));
+  } catch (err) { res.json([]); }
+});
+
+app.put('/api/other_equipment/:id', authMiddleware, blockAssetEdit, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const { id } = req.params;
+  const { name, zone, type, make, model, serial, ip_address, mac_address, warranty_expiry, comments } = req.body;
+  try {
+    const userClientId = req.user.role === 'admin' ? null : req.user.client_id;
+    const asset = (await pool.query('SELECT name, client_id FROM other_equipment WHERE id=$1', [id])).rows[0];
+    if (!asset) return res.status(404).json({ error: 'Not found' });
+    const assetClient = await getClientNameById(asset.client_id);
+    // Client accounts change comments only (blockAssetEdit already checked
+    // ownership and zone).
+    if (isClientAccount(req)) {
+      await pool.query('UPDATE other_equipment SET comments=COALESCE($1,comments),updated_at=CURRENT_TIMESTAMP WHERE id=$2 AND client_id=$3', [comments, id, req.user.client_id]);
+      await logActivity(asset.client_id || req.user.client_id, req.user.username, 'Updated', `Equipment ${asset.name || id} comments updated (${assetClient})`);
+      return res.json({ success: true });
+    }
+    const params = [name, zone, type, make, model, serial, ip_address, mac_address === undefined ? undefined : formatMac(mac_address || ''), warranty_expiry ? parseExpiryDate(warranty_expiry) : null, comments, id];
+    if (userClientId) params.push(userClientId);
+    await pool.query(
+      `UPDATE other_equipment SET name=COALESCE($1,name),zone=COALESCE($2,zone),type=COALESCE($3,type),make=COALESCE($4,make),model=COALESCE($5,model),serial=COALESCE($6,serial),
+        ip_address=COALESCE($7,ip_address),mac_address=COALESCE($8,mac_address),warranty_expiry=$9,comments=COALESCE($10,comments),updated_at=CURRENT_TIMESTAMP
+       WHERE id=$11${userClientId ? ' AND client_id=$12' : ''}`, params);
+    await logActivity(asset.client_id || userClientId || 1, req.user.username, 'Updated', `Equipment ${asset.name || id} updated (${assetClient})`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ============================================================
 // MONTHLY REPORTS
 // ============================================================
@@ -5331,6 +5400,29 @@ const SR_MESSAGE_SCHEMA = [
     last_read_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (sr_id, user_id)
   )`,
+];
+
+// R1: the Other equipment asset tab. Same statements as migrations/024_other_equipment.sql.
+const OTHER_EQUIPMENT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS other_equipment (
+    id SERIAL PRIMARY KEY,
+    client_id INTEGER,
+    name TEXT,
+    zone TEXT,
+    type TEXT,
+    make TEXT,
+    model TEXT,
+    serial TEXT,
+    ip_address TEXT,
+    mac_address TEXT,
+    warranty_expiry DATE,
+    comments TEXT,
+    eest_device_id TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS other_equipment_eest_device_id_key ON other_equipment (eest_device_id) WHERE eest_device_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS other_equipment_client_idx ON other_equipment (client_id)`,
 ];
 
 const EEST_DEVICE_SCHEMA = [
