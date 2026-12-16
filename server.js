@@ -408,6 +408,42 @@ async function emailPrefsFooter(email, key) {
   } catch (err) { return ''; }
 }
 
+// ---- SR emails that can be replied to (FEAT-009) ----
+// Every SR email carries [SR-1234] in its subject and is sent as a draft
+// then sent, so its conversationId and internetMessageId can be saved against
+// the SR (sr_email_threads); replies are matched to the SR by those. If the
+// draft can't be made, it's sent the plain way (the subject tag still matches).
+const GRAPH_MAILBOX = `https://graph.microsoft.com/v1.0/users/${SHARED_MAILBOX}`;
+function srSubject(subject, sr) {
+  const tag = `[${sr.sr_id}]`;
+  return subject.includes(tag) ? subject : `${subject} ${tag}`;
+}
+async function sendSrEmail(to, subject, html, sr, authHeader) {
+  if (!sr || !sr.id || !sr.sr_id) return sendEmailNotification(to, subject, html, authHeader);
+  const tagged = srSubject(subject, sr);
+  let draft;
+  try {
+    draft = (await axios.post(`${GRAPH_MAILBOX}/messages`, {
+      subject: tagged, body: { contentType: 'HTML', content: html },
+      toRecipients: String(to).split(',').map(e => ({ emailAddress: { address: e.trim() } })),
+    }, { headers: { Authorization: authHeader, 'Content-Type': 'application/json' }, timeout: 15000 })).data;
+  } catch (err) {
+    console.error('SR email draft failed, sending the plain way:', err.response?.data?.error?.message || err.message);
+    return sendEmailNotification(to, tagged, html, authHeader);
+  }
+  try {
+    await axios.post(`${GRAPH_MAILBOX}/messages/${encodeURIComponent(draft.id)}/send`, null, { headers: { Authorization: authHeader }, timeout: 15000 });
+  } catch (err) {
+    console.error('SR email send failed:', err.response?.data?.error?.message || err.message);
+    axios.delete(`${GRAPH_MAILBOX}/messages/${encodeURIComponent(draft.id)}`, { headers: { Authorization: authHeader }, timeout: 8000 }).catch(() => {});
+    return false;
+  }
+  try {
+    await pool.query('INSERT INTO sr_email_threads (sr_id, conversation_id, internet_message_id) VALUES ($1,$2,$3)', [sr.id, draft.conversationId || null, draft.internetMessageId || null]);
+  } catch (err) { console.error('Could not record the SR email thread:', err.message); }
+  return true;
+}
+
 // Every active user of a client, lowercased and de-duplicated.
 async function getClientUserEmails(clientId) {
   const result = await pool.query("SELECT DISTINCT LOWER(email) AS email FROM users WHERE client_id=$1 AND status='active'", [clientId]);
@@ -427,7 +463,8 @@ async function notifyClientUsers(clientId, subject, html, token, sr) {
     for (const u of await clientUsersWithPrefs(clientId)) {
       const key = sr && u.email === creator ? 'sr_own' : 'sr_all';
       if (!u.prefs[key]) continue;
-      if (await sendEmailNotification(u.email, subject, html + await emailPrefsFooter(u.email, key), `Bearer ${token}`)) sent++;
+      const body = html + await emailPrefsFooter(u.email, key);
+      if (await (sr ? sendSrEmail(u.email, subject, body, sr, `Bearer ${token}`) : sendEmailNotification(u.email, subject, body, `Bearer ${token}`))) sent++;
     }
   } catch (err) {
     console.error('Could not notify client users:', err.message);
@@ -478,7 +515,7 @@ async function emailNewAssignees(sr, added, priority, token) {
   if (!token || !sr || isDemoSr(sr)) return;
   for (const tech of added) {
     const techEmailBody = `<h2>You've been assigned a Service Request</h2><p><strong>SR ID:</strong> ${sr.sr_id}</p><p><strong>Subject:</strong> ${sr.subject}</p><p><strong>Client:</strong> ${sr.client}</p><p><strong>Site:</strong> ${sr.site}</p><p><strong>Priority:</strong> ${priority || sr.priority}</p><hr><p>View in CAMS: <a href="${process.env.APP_URL || "https://e-tech-cams.up.railway.app"}">Open Dashboard</a></p>`;
-    await sendEmailNotification(TECH_EMAILS[tech], `[CAMS] Assigned: ${sr.sr_id} — ${sr.subject}`, techEmailBody, `Bearer ${token}`);
+    await sendSrEmail(TECH_EMAILS[tech], `[CAMS] Assigned: ${sr.sr_id} — ${sr.subject}`, techEmailBody, sr, `Bearer ${token}`);
   }
 }
 
@@ -3255,7 +3292,7 @@ async function srForMessages(req, id) {
   return isEtechStaff(req) ? sr : null;
 }
 // author_org: the client's name on client messages, shown as "Jane Brown · KFTL" (FEAT-008).
-const srMessageOut = (m, sr) => ({ id: m.id, sr_id: m.sr_id, author_name: m.author_name, author_side: m.author_side, author_org: m.author_side === 'client' ? ((sr && sr.client) || '') : 'E-Tech', body: m.body, asks_client: m.asks_client, created_at: m.created_at });
+const srMessageOut = (m, sr) => ({ id: m.id, sr_id: m.sr_id, author_name: m.author_name, author_side: m.author_side, author_org: m.author_side === 'client' ? ((sr && sr.client) || '') : 'E-Tech', via_email: !!m.via_email, body: m.body, asks_client: m.asks_client, created_at: m.created_at });
 async function markSrRead(srId, reader) {
   await pool.query(`INSERT INTO sr_message_reads (sr_id, user_id, last_read_id, last_read_at)
       SELECT $1, $2, COALESCE(MAX(id), 0), CURRENT_TIMESTAMP FROM sr_messages WHERE sr_id = $1
@@ -3266,7 +3303,8 @@ async function markSrRead(srId, reader) {
 // Staff message: the client user who raised the SR and the client's admins.
 // Client message: support@ and the SR's assigned technicians. One email each,
 // through the shared mailbox.
-async function emailSrMessage(sr, msg) {
+// skip: the sender's own address (a reply by email isn't sent back to them).
+async function emailSrMessage(sr, msg, skip) {
   if (isDemoSr(sr)) return;
   const token = await getValidGraphToken();
   if (!token) return console.error('Cannot send SR message email — no Graph token available for the shared mailbox');
@@ -3288,14 +3326,169 @@ async function emailSrMessage(sr, msg) {
     const creator = String(sr.created_by || '').toLowerCase();
     for (const u of await clientUsersWithPrefs(sr.client_id)) {
       const key = u.email === creator ? 'sr_own' : (u.role === 'client_admin' ? 'sr_all' : null);
-      if (!key || !u.prefs[key]) continue;
-      await sendEmailNotification(u.email, subject, html + await emailPrefsFooter(u.email, key), `Bearer ${token}`);
+      if (!key || !u.prefs[key] || u.email === String(skip || '').toLowerCase()) continue;
+      await sendSrEmail(u.email, subject, html + await emailPrefsFooter(u.email, key), sr, `Bearer ${token}`);
     }
     return;
   }
   const to = [ADMIN_EMAIL, ...parseAssignees(sr.assigned_to).map(n => TECH_EMAILS[n]).filter(Boolean)];
-  for (const email of [...new Set(to)]) await sendEmailNotification(email, subject, html, `Bearer ${token}`);
+  for (const email of [...new Set(to)]) if (email.toLowerCase() !== String(skip || '').toLowerCase()) await sendSrEmail(email, subject, html, sr, `Bearer ${token}`);
 }
+
+// ---- Email replies into the SR chat (FEAT-009) ----
+// Every 2 minutes (and when someone opens the Support Inbox) new inbox mail is
+// matched to an SR: same conversation, then In-Reply-To / References naming
+// an SR email CAMS sent, then exactly one [SR-1234] tag in the subject. No
+// match: left in the inbox as today; the body is never used to guess. The
+// sender must be someone on that SR (a user of its client who can see it, or
+// E-Tech staff), else it's flagged "Sender isn't on this request" and left.
+// Automatic replies and demo SRs are ignored. Only the new text (quoted
+// history and signatures cut) is added, as a message "via email", with the
+// same effects as replying in CAMS; then the email moves to "Filed to service
+// requests". Each email is handled once (by internetMessageId).
+const SR_FILED_FOLDER = 'Filed to service requests';
+const SR_SENDER_FLAG = "Sender isn't on this request";
+const STAFF_DOMAIN = '@e-techsystemsja.com';
+let srRepliesRunning = null;
+let srFiledFolderId = null;
+
+const headerOf = (msg, name) => ((msg.internetMessageHeaders || []).find(h => String(h.name).toLowerCase() === name) || {}).value || '';
+function isAutoReply(msg) {
+  const from = String(msg.from?.emailAddress?.address || '').toLowerCase();
+  const subject = String(msg.subject || '');
+  const auto = headerOf(msg, 'auto-submitted').toLowerCase();
+  if (auto && auto !== 'no') return true;
+  if (headerOf(msg, 'x-autoreply') || headerOf(msg, 'x-autorespond')) return true;
+  if (/^(bulk|junk|list|auto_reply)$/i.test(headerOf(msg, 'precedence').trim())) return true;
+  if (/^<?>?$/.test(headerOf(msg, 'return-path').trim()) && headerOf(msg, 'return-path') !== '') return true;
+  if (/^(mailer-daemon|postmaster|no-?reply|do-?not-?reply|donotreply)\b/i.test(from.split('@')[0] || '')) return true;
+  return /^(automatic reply|auto(matic)?[- ]?reply|auto:|out of (the )?office|undeliverable|undelivered|delivery status notification|mail delivery (failed|failure)|returned mail)/i.test(subject.trim());
+}
+// Only what's new in a reply: cut at the quoted earlier email or a "-- "
+// signature line; drop ">" lines.
+function newReplyText(text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], s = line.trim();
+    if (/^-{2,}\s*Original Message\s*-{2,}$/i.test(s) || /^_{10,}$/.test(s)) break;
+    if (/^On\b.{0,250}\bwrote:$/i.test(s)) break;
+    if (/^On\b/.test(s) && s.length < 250 && i + 1 < lines.length && /\bwrote:$/i.test(lines[i + 1].trim())) break;
+    if (/^From:\s/i.test(s) && lines.slice(i + 1, i + 6).some(x => /^(Sent|Date|To|Subject|Cc):\s/i.test(x.trim()))) break;
+    if (line === '-- ' || s === '--') break;
+    if (/^>/.test(s)) continue;
+    out.push(line.replace(/\s+$/, ''));
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, SR_MESSAGE_MAX);
+}
+async function matchSrForEmail(msg) {
+  const byConv = msg.conversationId ? (await pool.query('SELECT sr_id FROM sr_email_threads WHERE conversation_id=$1 ORDER BY id DESC LIMIT 1', [msg.conversationId])).rows[0] : null;
+  let srRowId = byConv && byConv.sr_id;
+  if (!srRowId) {
+    const ids = (headerOf(msg, 'in-reply-to') + ' ' + headerOf(msg, 'references')).match(/<[^<>\s]+>/g) || [];
+    if (ids.length) {
+      const hit = (await pool.query('SELECT sr_id FROM sr_email_threads WHERE internet_message_id = ANY($1::text[]) ORDER BY id DESC LIMIT 1', [ids])).rows[0];
+      srRowId = hit && hit.sr_id;
+    }
+  }
+  if (!srRowId) {
+    const tags = [...new Set((String(msg.subject || '').match(/\[SR-\d{4,5}\]/gi) || []).map(t => t.slice(1, -1).toUpperCase()))];
+    if (tags.length === 1) {
+      const rows = (await pool.query('SELECT id FROM service_requests WHERE UPPER(sr_id)=$1', [tags[0]])).rows;
+      if (rows.length === 1) srRowId = rows[0].id;
+    }
+  }
+  return srRowId ? (await pool.query('SELECT * FROM service_requests WHERE id=$1', [srRowId])).rows[0] || null : null;
+}
+// Who sent it, if they're on this SR: { name, side, readerKey } or null.
+async function srEmailSender(sr, from, displayName) {
+  if (from.endsWith(STAFF_DOMAIN) && from !== SHARED_MAILBOX) {
+    const tech = Object.keys(TECH_EMAILS).find(n => TECH_EMAILS[n].toLowerCase() === from);
+    const name = tech || String(displayName || '').trim() || from;
+    return { name, side: 'etech', readerKey: 'staff:' + name.toLowerCase() };
+  }
+  const u = (await pool.query("SELECT * FROM users WHERE LOWER(email)=$1 AND status='active' AND client_id=$2", [from, sr.client_id])).rows[0];
+  if (!u) return null;
+  if (u.role === 'client_user') {
+    const zones = (await pool.query('SELECT z.name FROM user_zone_access uza JOIN zones z ON z.id=uza.zone_id WHERE uza.user_id=$1', [u.id])).rows.map(r => r.name);
+    if (!zones.includes(sr.site) && String(sr.created_by || '').toLowerCase() !== from) return null;
+  }
+  return { name: personName(u), side: 'client', readerKey: 'u' + u.id };
+}
+async function srFiledFolder(authHeader) {
+  if (srFiledFolderId) return srFiledFolderId;
+  const found = (await axios.get(`${GRAPH_MAILBOX}/mailFolders`, { headers: { Authorization: authHeader }, timeout: 15000, params: { $filter: `displayName eq '${SR_FILED_FOLDER}'`, $select: 'id' } })).data.value[0];
+  srFiledFolderId = found ? found.id : (await axios.post(`${GRAPH_MAILBOX}/mailFolders`, { displayName: SR_FILED_FOLDER }, { headers: { Authorization: authHeader, 'Content-Type': 'application/json' }, timeout: 15000 })).data.id;
+  return srFiledFolderId;
+}
+async function recordInbound(msg, srId, outcome, detail) {
+  await pool.query('INSERT INTO sr_email_inbound (internet_message_id, graph_id, sr_id, outcome, detail) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [msg.internetMessageId, msg.id, srId || null, outcome, detail || null]);
+}
+async function fileSrReply(msg, authHeader) {
+  const imid = msg.internetMessageId;
+  if (!imid || (await pool.query('SELECT 1 FROM sr_email_inbound WHERE internet_message_id=$1', [imid])).rowCount) return null;
+  const from = String(msg.from?.emailAddress?.address || '').toLowerCase();
+  if (!from || from === SHARED_MAILBOX) return recordInbound(msg, null, 'own');
+  if (isAutoReply(msg)) return recordInbound(msg, null, 'automatic');
+  const sr = await matchSrForEmail(msg);
+  if (!sr) return recordInbound(msg, null, 'no-match');
+  if (isDemoSr(sr)) return recordInbound(msg, sr.id, 'demo');
+  const who = await srEmailSender(sr, from, msg.from?.emailAddress?.name);
+  if (!who) {
+    await axios.patch(`${GRAPH_MAILBOX}/messages/${encodeURIComponent(msg.id)}`, { flag: { flagStatus: 'flagged' }, categories: [...new Set([...(msg.categories || []), SR_SENDER_FLAG])] },
+      { headers: { Authorization: authHeader, 'Content-Type': 'application/json' }, timeout: 15000 }).catch(err => console.error('Could not flag the email:', err.message));
+    return recordInbound(msg, sr.id, 'sender-not-on-request', from);
+  }
+  const text = newReplyText(msg.body?.content || '');
+  if (!text) return recordInbound(msg, sr.id, 'empty');
+  const fromClient = who.side === 'client';
+  const saved = (await pool.query(
+    `INSERT INTO sr_messages (sr_id, author_user_id, author_name, author_side, body, asks_client, via_email) VALUES ($1,$2,$3,$4,$5,FALSE,TRUE) RETURNING *`,
+    [sr.id, who.readerKey, who.name, who.side, text])).rows[0];
+  await recordInbound(msg, sr.id, 'filed');
+  await markSrRead(sr.id, who.readerKey);
+  const status = fromClient && sr.status === SR_WAITING ? 'In Progress' : sr.status;
+  if (status !== sr.status) {
+    await pool.query('UPDATE service_requests SET status=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2', [status, sr.id]);
+    await pool.query('INSERT INTO sr_history (sr_id,time,msg) VALUES ($1,$2,$3)', [sr.id, new Date().toLocaleTimeString(), `Status: ${sr.status || '—'} → ${status} by ${who.name} (email reply)`]);
+    notifyEest({ ...sr, status });
+  }
+  await logActivity(sr.client_id || 1, who.name, 'Message', `SR ${sr.sr_id}: email reply from ${fromClient ? 'the client' : 'E-Tech'} added to the chat` + (status !== sr.status ? ` (now ${status})` : ''));
+  queueEest('sr-message', saved.id);
+  emailSrMessage({ ...sr, status }, saved, from).catch(err => console.error('SR message email failed:', err.message));
+  try {
+    await axios.post(`${GRAPH_MAILBOX}/messages/${encodeURIComponent(msg.id)}/move`, { destinationId: await srFiledFolder(authHeader) }, { headers: { Authorization: authHeader, 'Content-Type': 'application/json' }, timeout: 15000 });
+  } catch (err) { console.error('Could not move the filed email:', err.response?.data?.error?.message || err.message); }
+  return 'filed';
+}
+// Checks the last 7 days of inbox mail. One run at a time; a Graph failure
+// just waits for the next run.
+function processSrReplies() {
+  if (srRepliesRunning) return srRepliesRunning;
+  srRepliesRunning = (async () => {
+    let filed = 0;
+    if (!dbConnected) return filed;
+    const token = await getValidGraphToken();
+    if (!token) return filed;
+    const authHeader = `Bearer ${token}`;
+    try {
+      const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const list = (await axios.get(`${GRAPH_MAILBOX}/mailFolders/inbox/messages`, {
+        headers: { Authorization: authHeader, Prefer: 'outlook.body-content-type="text"' }, timeout: 20000,
+        params: { $top: 50, $orderby: 'receivedDateTime desc', $filter: `receivedDateTime ge ${since}`, $select: 'id,subject,from,conversationId,internetMessageId,internetMessageHeaders,body,categories' },
+      })).data.value || [];
+      for (const msg of list.reverse()) {
+        try { if (await fileSrReply(msg, authHeader) === 'filed') filed++; }
+        catch (err) { console.error('Email reply filing failed:', err.message); }
+      }
+    } catch (err) {
+      console.error('Checking the mailbox for SR replies failed:', err.response?.data?.error?.message || err.message);
+    }
+    return filed;
+  })().finally(() => { srRepliesRunning = null; });
+  return srRepliesRunning;
+}
+setInterval(() => { processSrReplies().catch(() => {}); }, 2 * 60 * 1000);
 
 // For each SR the user can see that has messages: the unread count and, while
 // it's Waiting on client, the latest question (client "Needs your attention").
@@ -4468,6 +4661,8 @@ app.get('/api/outlook/emails', authMiddleware, requireStaff, async (req, res) =>
   }
   try {
     const folder = req.query.folder || 'inbox';
+    // Replies to SR emails are filed first (FEAT-009), so the inbox shows only what needs a person.
+    if (folder === 'inbox') await Promise.race([processSrReplies().catch(() => 0), new Promise(r => setTimeout(r, 8000))]);
     let endpoint;
     switch(folder) {
       case 'sent': endpoint = `https://graph.microsoft.com/v1.0/users/${SHARED_MAILBOX}/mailFolders/sentitems/messages`; break;
@@ -4485,14 +4680,15 @@ app.get('/api/outlook/emails', authMiddleware, requireStaff, async (req, res) =>
         $filter: `receivedDateTime ge ${thirtyDaysAgo}`,
         // No body: the list only needs the preview. Opening an email loads
         // the full body from /api/outlook/message/:id.
-        $select: 'id,subject,from,toRecipients,receivedDateTime,bodyPreview,isRead,flag,hasAttachments,webLink'
+        $select: 'id,subject,from,toRecipients,receivedDateTime,bodyPreview,isRead,flag,hasAttachments,webLink,categories'
       }
     });
     const emails = response.data.value.map(msg => ({
       id: msg.id, sender: msg.from?.emailAddress?.name || 'Unknown', sender_email: msg.from?.emailAddress?.address || '',
       recipient: msg.toRecipients?.map(r => r.emailAddress?.name).join(', ') || '', subject: msg.subject || '(no subject)',
       body: msg.bodyPreview || '', is_read: msg.isRead, is_flagged: !!msg.flag?.flagStatus,
-      folder: folder, created_at: msg.receivedDateTime, has_attachments: msg.hasAttachments, webLink: msg.webLink
+      folder: folder, created_at: msg.receivedDateTime, has_attachments: msg.hasAttachments, webLink: msg.webLink,
+      sender_not_on_request: (msg.categories || []).includes(SR_SENDER_FLAG)
     }));
     res.json(emails);
   } catch (err) {
@@ -4939,6 +5135,25 @@ const PASSWORD_RESET_SCHEMA = [
   `ALTER TABLE invites ADD COLUMN IF NOT EXISTS last_name TEXT`,
   // FEAT-010: a client user's email choices; NULL = the defaults for their role.
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_prefs JSONB`,
+  // FEAT-009: replies to SR emails filed into the SR's chat.
+  `CREATE TABLE IF NOT EXISTS sr_email_threads (
+    id SERIAL PRIMARY KEY,
+    sr_id INTEGER NOT NULL,
+    conversation_id TEXT,
+    internet_message_id TEXT,
+    sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS sr_email_threads_conv_idx ON sr_email_threads (conversation_id)`,
+  `CREATE INDEX IF NOT EXISTS sr_email_threads_msg_idx ON sr_email_threads (internet_message_id)`,
+  `CREATE TABLE IF NOT EXISTS sr_email_inbound (
+    internet_message_id TEXT PRIMARY KEY,
+    graph_id TEXT,
+    sr_id INTEGER,
+    outcome TEXT NOT NULL,
+    detail TEXT,
+    processed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `ALTER TABLE sr_messages ADD COLUMN IF NOT EXISTS via_email BOOLEAN NOT NULL DEFAULT FALSE`,
 ];
 
 const EXPIRY_ALERT_SCHEMA = [
