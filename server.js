@@ -2628,6 +2628,42 @@ function portalEestError(res, err) {
   res.status(500).json({ error: err.message });
 }
 
+// INT-11: the client's equipment orders, for the Procurement widget and its modal on the client
+// dashboard. EEST sends only allowed fields (no money, files, supplier, PO number or tracking). A
+// client_user sees only items going to their sites (an item with no site is client-admin only); the
+// counts are worked out here from what the user can see.
+const CLIENT_PO_STEPS = [['ordered', 'Ordered'], ['shipped', 'Shipped'], ['arrived_jamaica', 'In Jamaica'], ['received', 'Received'], ['on_site', 'On site']];
+app.get('/api/client-portal/procurement', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.json({ linked: false });
+  try {
+    const c = await portalEestClient(req);
+    if (!c) return res.json({ linked: false });
+    let data;
+    try { data = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/procurement${portalDemoQuery(c)}`); }
+    catch (err) { console.error('EEST orders for the client portal:', err.message); return res.json({ linked: true, available: false }); }
+    let orders = Array.isArray(data.orders) ? data.orders : [];
+    if (req.user.role !== 'client_admin') {
+      const allowed = new Set((await pool.query('SELECT zone_id FROM user_zone_access WHERE user_id=$1', [req.user.id])).rows.map(r => r.zone_id));
+      orders = orders.map(o => ({ ...o, items: (o.items || []).map(i => ({ ...i, places: (i.places || []).filter(p => p.camsZoneId != null && allowed.has(p.camsZoneId)) })).filter(i => i.places.length) }))
+        .filter(o => o.items.length);
+    }
+    orders = orders.map(o => ({ ...o, items: (o.items || []).map(i => ({ ...i, places: (i.places || []).map(p => ({ site: p.site || null, location: p.location || null, ...(p.camsAsset ? { camsAsset: p.camsAsset } : {}) })) })) }));
+    const today = /^\d{4}-\d{2}-\d{2}$/.test(data.today || '') ? data.today : new Date().toISOString().slice(0, 10);
+    const weekEnd = new Date(Date.parse(today + 'T12:00:00Z') + 7 * 864e5).toISOString().slice(0, 10);
+    const coming = orders.filter(o => o.stage !== 'received' && o.stage !== 'on_site' && o.expectedArrival && o.expectedArrival >= today);
+    res.json({
+      linked: true, available: true, today, orders,
+      summary: {
+        orders: orders.length,
+        stages: CLIENT_PO_STEPS.map(([stage, label]) => ({ stage, label, count: orders.filter(o => o.stage === stage).length })),
+        nextArrival: coming.map(o => o.expectedArrival).sort()[0] || null,
+        arrivingThisWeek: coming.filter(o => o.expectedArrival <= weekEnd).length,
+      },
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/api/client-portal/projects', authMiddleware, async (req, res) => {
   if (!portalClientOnly(req, res)) return;
   if (!dbConnected) return res.json({ linked: false });

@@ -503,6 +503,29 @@ input[type="date"] { color-scheme:dark; }
 .cp-card-site { font-size:11px;color:var(--text-secondary);margin:2px 0 10px; }
 .cp-pill { display:inline-block;padding:2px 9px;border-radius:10px;font-size:10px;font-weight:600;white-space:nowrap;background:var(--brand-nav-tint,rgba(99,102,241,0.15));color:var(--accent); }
 .cp-pill.done { background:rgba(52,211,153,0.15);color:#34d399; } .cp-pill.warn { background:rgba(251,191,36,0.15);color:#d97706; } .cp-pill.bad { background:rgba(255,94,122,0.15);color:#ff5e7a; }
+/* INT-11: the client Procurement widget (the Operations Center admin widget's look) and its modal. */
+.cp-po-title { background:none;border:none;padding:0;cursor:pointer;font-family:inherit; }
+.cp-po-title:hover { color:var(--accent); }
+.cp-pw-steps { position:relative;display:flex;justify-content:space-between;padding-top:4px;margin-bottom:12px; }
+.cp-pw-steps::before { content:'';position:absolute;left:22px;right:22px;top:22px;height:2px;background:var(--card-border); }
+.cp-po-step { position:relative;display:flex;flex-direction:column;align-items:center;gap:4px;width:60px;min-width:0;background:none;border:none;padding:0;cursor:pointer;font-family:inherit;color:var(--text-secondary); }
+.cp-po-step b { width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:800;background:var(--card-bg);border:2px solid var(--card-border);color:var(--text-secondary); }
+.cp-po-step.on b { border-color:var(--accent);color:var(--text-primary);background:var(--brand-nav-tint,rgba(99,102,241,0.15)); }
+.cp-po-step:hover b { filter:brightness(1.2); }
+.cp-po-step span { font-size:11px;text-align:center;line-height:1.2; }
+.cp-po-boxes { display:grid;grid-template-columns:1fr 1fr;gap:8px; }
+.cp-po-box { border:1px solid var(--card-border);border-radius:8px;padding:8px 10px; }
+.cp-po-box .l { display:block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-secondary); }
+.cp-po-box .v { display:block;font-size:18px;font-weight:800;color:var(--text-primary); }
+.cp-po-filter { display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px; }
+.cp-po-group { font-size:12px;font-weight:700;color:var(--text-primary);margin:14px 0 4px;display:flex;align-items:center;gap:8px; }
+.cp-po-tl { display:flex;flex-direction:column;gap:0; }
+.cp-po-tl div { display:flex;align-items:center;gap:10px;padding:6px 0;font-size:13px;color:var(--text-secondary); }
+.cp-po-tl div i { width:10px;height:10px;border-radius:50%;border:2px solid var(--card-border);flex:none; }
+.cp-po-tl div.done { color:var(--text-primary); }
+.cp-po-tl div.done i { background:var(--accent);border-color:var(--accent); }
+.cp-po-specs { display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px 14px;font-size:13px; }
+.cp-po-specs span { display:block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-secondary); }
 .cp-bar { height:6px;border-radius:3px;background:var(--hover-bg,rgba(127,127,127,0.15));overflow:hidden;margin:6px 0 4px; }
 .cp-bar > i { display:block;height:100%;background:var(--client-button-gradient);border-radius:3px; }
 .cp-unavail { padding:16px;text-align:center;color:var(--text-secondary);font-size:13px; }
@@ -635,6 +658,7 @@ input[type="month"] { color-scheme:dark; } :root.light-theme input[type="month"]
 <div class="modal-overlay" id="edit-zones-modal"><div class="modal"><button class="modal-close" onclick="closeAddModal('edit-zones-modal')"><i class="ti ti-x"></i></button><div class="modal-title">🗺️ Sites they can see</div><div class="modal-sub" id="edit-zones-sub"></div><div class="modal-section"><div id="edit-zones-list" style="max-height:220px;overflow-y:auto;border:1px solid var(--select-border);border-radius:6px;padding:8px;"></div></div><div class="modal-footer"><button class="btn" onclick="closeAddModal('edit-zones-modal')">Cancel</button><button class="btn btn-accent" onclick="saveZoneAccess()"><i class="ti ti-device-floppy"></i> Save</button></div></div></div>
 <div class="modal-overlay" id="manage-zones-modal"><div class="modal"><button class="modal-close" onclick="closeAddModal('manage-zones-modal')"><i class="ti ti-x"></i></button><div class="modal-title">🗺️ Manage Sites</div><div class="modal-section"><div class="modal-section-title">Your Sites</div><div id="manage-zones-list" style="margin-bottom:10px;"></div><div style="display:flex;gap:6px;"><input type="text" id="new-zone-name" placeholder="Site name, e.g. MOB North"><button class="btn btn-sm btn-accent" onclick="addZone()">Add</button></div></div><div class="modal-section" id="zone-suggestions-section" style="display:none;"><div class="modal-section-title">Suggested from your assets</div><div id="zone-suggestions" style="display:flex;flex-wrap:wrap;gap:6px;"></div></div><div class="modal-footer"><button class="btn btn-accent" onclick="closeAddModal('manage-zones-modal')">Done</button></div></div></div>
 <div class="modal-overlay" id="edit-client-modal"><div class="modal"><button class="modal-close" onclick="closeAddModal('edit-client-modal')"><i class="ti ti-x"></i></button><div class="modal-title">Client details</div><div class="modal-sub">Clients are managed in Operations Center: name, full name, phone, address, SLA and logos are changed there and arrive here automatically.</div><div class="modal-section"><div class="modal-grid"><div class="modal-field"><label>Client</label><div id="edit-client-name" style="font-size:13px;padding:8px 0;font-weight:600;"></div></div><div class="modal-field"><label>Full name</label><div id="edit-client-fullname" style="font-size:13px;opacity:.85;padding:8px 0;"></div></div><div class="modal-field"><label>Phone</label><div id="edit-client-phone" style="font-size:13px;opacity:.85;padding:8px 0;"></div></div><div class="modal-field"><label>Address</label><div id="edit-client-address" style="font-size:13px;opacity:.85;padding:8px 0;"></div></div></div></div><div class="modal-section"><div class="modal-section-title">Maintenance SLA</div><div id="edit-client-sla" style="font-size:13px;opacity:.85;"></div></div><div class="modal-section"><div class="modal-section-title">Portal users</div><div id="edit-client-users" style="font-size:13px;opacity:.85;"></div></div><div class="modal-section"><div class="modal-section-title">Demo data</div><div id="edit-client-demo"></div></div><div class="modal-footer"><button class="btn" onclick="closeAddModal('edit-client-modal')">Close</button><a class="btn btn-accent" id="edit-client-ops" target="_blank" rel="noopener" style="text-decoration:none;"><i class="ti ti-external-link"></i> Edit in Operations Center</a></div></div></div>
+<div class="modal-overlay" id="cp-proc-modal"><div class="modal wide"><button class="modal-close" onclick="closeAddModal('cp-proc-modal')"><i class="ti ti-x"></i></button><div id="cp-proc-body"></div></div></div>
 <div class="modal-overlay" id="add-camera-modal"><div class="modal wide"><button class="modal-close" onclick="closeAddModal('add-camera-modal')"><i class="ti ti-x"></i></button><div class="modal-title">📷 Add Camera</div><div class="modal-section"><div class="modal-grid">
   <div class="modal-field"><label>Client <span class="required-star">*</span></label><select id="add-cam-client" onchange="onAddAssetClientChange('camera')"></select></div>
   <div class="modal-field"><label>Site <span class="required-star">*</span></label><input type="text" id="add-cam-zone" list="add-cam-zone-list" placeholder="e.g. MOB North"><datalist id="add-cam-zone-list"></datalist></div>
@@ -1138,8 +1162,41 @@ async function cpAttnAct(i,mode,btn){var a=(CP.att||[])[i];if(!a)return;var val=
   try{await apiCall(path,{method:'POST',body:JSON.stringify(body)});toast(msg,'success');if(a.kind==='maint')loadData();else renderClientOverview();}
   catch(err){if(btn)btn.disabled=false;toast(err.message,'error');}}
 function cpOpenSRs(){return(SERVICE_REQUESTS||[]).filter(function(r){if(r.status==='Resolved'||r.status==='Retracted')return false;return!userClient||(r.client||'').toLowerCase()===userClient.toLowerCase();});}
+// INT-11: the client's equipment orders (Operations Center), as the admin dashboard's Procurement
+// widget: five steps with counts, arriving this week and the next arrival (no Late box). The title
+// or a step opens the items, grouped by project; an item opens its details and timeline. No prices,
+// files, suppliers, PO or tracking numbers ever reach this page.
+async function cpLoadProcurement(){try{CP.proc=await apiCall('/client-portal/procurement');}catch(err){CP.proc=null;}return CP.proc;}
+function cpProcurementPanel(pr){if(!pr||!pr.available||!pr.summary||!pr.summary.orders)return'';var s=pr.summary,h='<div class="panel" id="cp-procurement"><div class="panel-header"><button type="button" class="panel-title cp-po-title" onclick="cpOpenProcurement(\'\')">Procurement</button><span class="cp-meta" style="font-weight:600;">'+plural(s.orders,'order','orders')+'</span></div><div class="cp-pw-steps">';
+  s.stages.forEach(function(x){h+='<button type="button" class="cp-po-step'+(x.count?' on':'')+'" onclick="cpOpenProcurement(\''+esc(x.stage)+'\')" aria-label="'+esc(x.label+': '+x.count)+'"><b>'+x.count+'</b><span>'+esc(x.label)+'</span></button>';});
+  return h+'</div><div class="cp-po-boxes"><div class="cp-po-box"><span class="l">Arriving this week</span><span class="v">'+(s.arrivingThisWeek||0)+'</span></div><div class="cp-po-box"><span class="l">Next arrival</span><span class="v">'+(s.nextArrival?esc(cpShort(s.nextArrival)):'<span style="color:var(--text-secondary);">None</span>')+'</span></div></div></div>';}
+function cpOpenProcurement(step){CP.procStep=step||'';CP.procItem=null;cpRenderProcurement();openAddModal('cp-proc-modal');}
+function cpProcStep(step){CP.procStep=step||'';CP.procItem=null;cpRenderProcurement();}
+function cpProcArriving(o){return o.expectedArrival&&o.stage!=='received'&&o.stage!=='on_site'?'Arriving '+cpDay(o.expectedArrival):'';}
+function cpRenderProcurement(){var el=document.getElementById('cp-proc-body'),pr=CP.proc||{},orders=pr.orders||[];if(!el)return;if(CP.procItem)return cpRenderProcItem();
+  var steps=(pr.summary&&pr.summary.stages)||[],cur=steps.filter(function(x){return x.stage===CP.procStep;})[0];
+  var h='<div class="modal-title">'+(cur?esc(cur.label):'Ordered equipment')+'</div><div class="modal-sub">Equipment ordered for your projects and where each order is.</div><div class="cp-po-filter"><button type="button" class="btn btn-sm'+(CP.procStep?'':' btn-accent')+'" onclick="cpProcStep(\'\')">All steps</button>';
+  steps.forEach(function(x){h+='<button type="button" class="btn btn-sm'+(CP.procStep===x.stage?' btn-accent':'')+'" onclick="cpProcStep(\''+esc(x.stage)+'\')">'+esc(x.label)+' ('+x.count+')</button>';});
+  h+='</div>';var groups=[],byId={};
+  orders.forEach(function(o,oi){if(CP.procStep&&o.stage!==CP.procStep)return;var g=byId[o.projectId];if(!g){g=byId[o.projectId]={name:o.projectName,demo:o.isDemo,rows:[]};groups.push(g);}
+    var items=o.items||[];if(!items.length)g.rows.push({o:o,oi:oi,ii:-1});items.forEach(function(it,ii){g.rows.push({o:o,oi:oi,ii:ii,it:it});});});
+  if(!groups.length)h+='<div class="cp-unavail">Nothing at this step.</div>';
+  groups.forEach(function(g){h+='<div class="cp-po-group"><i class="ti ti-folder" style="color:var(--accent);"></i> '+esc(g.name||'Project')+(g.demo?' <span class="cp-pill warn">Demo</span>':'')+'</div>';
+    g.rows.forEach(function(r){var it=r.it,sub=it?[it.model,it.manufacturer].filter(Boolean).join(' · '):'Items to be confirmed',arr=cpProcArriving(r.o);
+      h+='<div class="cp-row clickable" tabindex="0" role="button" onclick="cpOpenProcItem('+r.oi+','+r.ii+')" onkeydown="if(event.key===\'Enter\')this.click()"><div class="cp-row-main"><div class="cp-row-title">'+esc(it?it.name:'Equipment order')+(it&&it.quantity>1?' <span style="color:var(--text-secondary);font-weight:500;">× '+it.quantity+'</span>':'')+'</div><div class="cp-meta">'+esc(sub)+(arr?(sub?' · ':'')+esc(arr):'')+'</div></div>'+cpStagePill(r.o.stageLabel||r.o.stage,r.o.stage==='received'||r.o.stage==='on_site')+'</div>';});});
+  el.innerHTML=h;}
+function cpOpenProcItem(oi,ii){CP.procItem={oi:oi,ii:ii};cpRenderProcurement();}
+function cpProcBack(){CP.procItem=null;cpRenderProcurement();}
+function cpOpenProcAsset(type,id){closeAddModal('cp-proc-modal');openExpiringAsset(type,id,null);}
+function cpRenderProcItem(){var el=document.getElementById('cp-proc-body'),pr=CP.proc||{},o=(pr.orders||[])[CP.procItem.oi];if(!o){CP.procItem=null;return cpRenderProcurement();}var it=(o.items||[])[CP.procItem.ii]||null;
+  var h='<button type="button" class="link-btn" style="padding:0;margin-bottom:8px;" onclick="cpProcBack()"><i class="ti ti-arrow-left"></i> All items</button><div class="modal-title">'+esc(it?it.name:'Equipment order')+(it&&it.quantity>1?' × '+it.quantity:'')+'</div><div class="modal-sub">'+esc(o.projectName||'')+(o.isDemo?' · Demo':'')+'</div>';
+  if(it&&(it.model||it.manufacturer||(it.specs||[]).length)){h+='<div class="modal-section"><div class="modal-section-title">Equipment</div><div class="cp-po-specs">'+(it.model?'<div><span>Model</span>'+esc(it.model)+'</div>':'')+(it.manufacturer?'<div><span>Manufacturer</span>'+esc(it.manufacturer)+'</div>':'')+(it.specs||[]).map(function(x){return'<div><span>'+esc(x.label)+'</span>'+esc(x.value)+'</div>';}).join('')+'</div></div>';}
+  var places=(it&&it.places)||[];h+='<div class="modal-section"><div class="modal-section-title">Where it\'s going</div><div class="cp-meta" style="font-size:13px;">Project: '+esc(o.projectName||'')+'</div>';
+  places.forEach(function(p){var where=[p.site,p.location].filter(Boolean).join(' · ');h+='<div class="cp-row"><i class="ti ti-map-pin" style="color:var(--accent);"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(where||'Site to be confirmed')+'</div></div>'+(p.camsAsset?'<button type="button" class="link-btn" onclick="cpOpenProcAsset(\''+esc(p.camsAsset.type)+'\','+Number(p.camsAsset.id)+')">View in CAMS →</button>':'')+'</div>';});
+  h+='</div><div class="modal-section"><div class="modal-section-title">Timeline</div><div class="cp-po-tl">'+(o.steps||[]).map(function(x){return'<div class="'+(x.done?'done':'')+'"><i></i><span style="flex:1;">'+esc(x.label)+'</span><span>'+(x.date?esc(cpDay(x.date)):'')+'</span></div>';}).join('')+'</div>'+(cpProcArriving(o)?'<div class="cp-meta" style="margin-top:6px;"><i class="ti ti-truck-delivery"></i> Expected '+esc(cpDay(o.expectedArrival))+'</div>':'')+'</div>';
+  el.innerHTML=h;}
 async function renderClientOverview(){var el=document.getElementById('client-overview'),tab=document.getElementById('tab-dashboard');if(!el)return;tab.classList.add('cp-on');var tk=document.getElementById('dashboard-ticker');if(tk)tk.style.display='none';if(!el.innerHTML)el.innerHTML='<div class="cp-unavail">Loading…</div>';
-  var r=await Promise.all([apiCall('/client-portal/overview').catch(function(){return null;}),apiCall('/dashboard/stats').catch(function(){return null;}),cpLoadProjects()]);if(currentTab!=='dashboard'||!isClientLogin())return;
+  var r=await Promise.all([apiCall('/client-portal/overview').catch(function(){return null;}),apiCall('/dashboard/stats').catch(function(){return null;}),cpLoadProjects(),cpLoadProcurement()]);if(currentTab!=='dashboard'||!isClientLogin())return;
   var o=r[0]||{},s=r[1]||{},l=r[2]||{},srs=cpOpenSRs(),waitingSR=srs.filter(function(x){return x.status==='Waiting on client';}).length;CP.overview=o;
   var hr=new Date().getHours(),greet=hr<12?'Good morning':hr<17?'Good afternoon':'Good evening';
   var h='<div class="cp-greet"><div><h2>'+greet+(o.first_name?', '+esc(o.first_name):'')+'</h2><div class="cp-sub">'+esc(o.client_name||userClient||'')+(o.sites?' · '+plural(o.sites,'site','sites'):'')+'</div></div><button class="btn btn-accent" onclick="openAddSRModal()"><i class="ti ti-plus"></i> New service request</button></div>';
@@ -1160,7 +1217,7 @@ async function renderClientOverview(){var el=document.getElementById('client-ove
   (l.arrivals||[]).forEach(function(a){up.push({d:a.expectedArrival,t:'Equipment arriving'+(a.late?' (late)':''),m:a.projectName||'',i:'ti-truck-delivery'});});
   (exp.groups||[]).forEach(function(g){var msa=g.label==='MSA expires';up.push({d:g.date,t:msa?(g.count===1?'1 MSA expires':g.count+' MSAs expire'):g.count+' '+String(g.type||'device').toLowerCase()+' '+(g.count===1?'warranty expires':'warranties expire'),m:g.site||'',i:msa?'ti-license':'ti-shield-check'});});
   up.sort(function(a,b){return String(a.d).localeCompare(String(b.d));});
-  var right='<div class="panel" id="cp-coming"><div class="panel-header"><span class="panel-title">Coming up</span></div>'+(up.length?up.slice(0,7).map(function(u){return'<div class="cp-row"><i class="ti '+u.i+'" style="color:var(--accent);font-size:16px;"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(u.t)+'</div><div class="cp-meta">'+esc(cpDay(u.d))+(u.m?' · '+esc(u.m):'')+'</div></div></div>';}).join(''):'<div class="cp-unavail">Nothing coming up.</div>')+'</div>';
+  var right=cpProcurementPanel(r[3])+'<div class="panel" id="cp-coming"><div class="panel-header"><span class="panel-title">Coming up</span></div>'+(up.length?up.slice(0,7).map(function(u){return'<div class="cp-row"><i class="ti '+u.i+'" style="color:var(--accent);font-size:16px;"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(u.t)+'</div><div class="cp-meta">'+esc(cpDay(u.d))+(u.m?' · '+esc(u.m):'')+'</div></div></div>';}).join(''):'<div class="cp-unavail">Nothing coming up.</div>')+'</div>';
   h+='<div class="cp-grid2"><div>'+left+'</div><div>'+right+'</div></div>';
   el.innerHTML=h;}
 async function renderClientProject(){var el=document.getElementById('projects-body'),id=CP.detailId,p;el.innerHTML='<div class="cp-unavail">Loading…</div>';
