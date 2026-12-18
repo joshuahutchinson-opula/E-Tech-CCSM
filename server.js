@@ -3837,7 +3837,7 @@ app.get('/api/ticker', authMiddleware, async (req, res) => {
 app.get('/api/client-names', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json([]);
   try {
-    const result = await pool.query('SELECT id,name FROM clients');
+    const result = await pool.query('SELECT id,name FROM clients ORDER BY LOWER(name)');
     res.json(result.rows);
   } catch (err) { res.json([]); }
 });
@@ -3849,7 +3849,7 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
     const result = await pool.query(`SELECT id,name,full_name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,maintenance_sla,
       to_char(sla_start,'YYYY-MM-DD') AS sla_start, to_char(sla_end,'YYYY-MM-DD') AS sla_end, sla_interval_months,
       ${slaMonthsSql('clients.id')} AS service_interval_months, portal_demo,
-      (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs, eest_client_id FROM clients`);
+      (SELECT COUNT(*)::int FROM service_requests s WHERE s.client_id = clients.id AND s.is_demo) AS demo_srs, eest_client_id FROM clients ORDER BY LOWER(name)`);
     // INT-8: where this client's portal users are managed (EEST's client page).
     const ops = eestAppUrl();
     // FEAT-010: kinds of email that no active user of the client gets any more.
@@ -4568,12 +4568,12 @@ app.get('/api/users', authMiddleware, async (req, res) => {
        LEFT JOIN user_zone_access uza ON uza.user_id = u.id
        LEFT JOIN zones z ON z.id = uza.zone_id
        WHERE ($1::int IS NULL OR u.client_id = $1)
-       GROUP BY u.id, c.name ORDER BY c.name, u.email`, [onlyClient]
+       GROUP BY u.id, c.name ORDER BY LOWER(c.name), u.email`, [onlyClient]
     );
     const invites = await pool.query(
       `SELECT i.id,i.email,i.first_name,i.last_name,i.role,i.client_id,c.name AS client_name,i.expires_at,i.created_at,
               (SELECT COALESCE(array_agg(z.name ORDER BY z.name), '{}') FROM zones z WHERE z.id = ANY(i.zone_ids)) AS zones
-       FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.used_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP AND ($1::int IS NULL OR i.client_id = $1) ORDER BY c.name, i.email`, [onlyClient]
+       FROM invites i JOIN clients c ON c.id = i.client_id WHERE i.used_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP AND ($1::int IS NULL OR i.client_id = $1) ORDER BY LOWER(c.name), i.email`, [onlyClient]
     );
     res.json({ users: users.rows, invites: invites.rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -5984,7 +5984,7 @@ async function buildAdminReport(range) {
   const { start, end } = range;
   const dateRangeStr = formatDateRange(start, end);
 
-  const clientsResult = await pool.query('SELECT id,name,email FROM clients');
+  const clientsResult = await pool.query('SELECT id,name,email FROM clients ORDER BY LOWER(name)');
   const clients = clientsResult.rows;
 
   const totalCameras = await pool.query('SELECT status FROM cameras');
@@ -6220,7 +6220,7 @@ async function runMonthlyReports(range = previousReportPeriod()) {
     } catch (err) {
       console.error('❌ Admin report failed:', err.message);
     }
-    const clients = await pool.query('SELECT id,name FROM clients ORDER BY id');
+    const clients = await pool.query('SELECT id,name FROM clients ORDER BY LOWER(name)');
     for (const client of clients.rows) {
       try {
         const recipients = await clientRecipients(client.id);
@@ -6880,11 +6880,11 @@ app.post('/api/reports/generate', authMiddleware, requireAdmin, async (req, res)
   try {
     let clients = [];
     if (client_ids === 'all') {
-      clients = (await pool.query('SELECT id, name FROM clients ORDER BY name')).rows;
+      clients = (await pool.query('SELECT id, name FROM clients ORDER BY LOWER(name)')).rows;
     } else if (Array.isArray(client_ids)) {
       const ids = [...new Set(client_ids.map(parseReportId))];
       if (ids.some(id => !id)) return res.status(400).json({ error: 'Invalid client id.' });
-      clients = ids.length ? (await pool.query('SELECT id, name FROM clients WHERE id = ANY($1::int[]) ORDER BY name', [ids])).rows : [];
+      clients = ids.length ? (await pool.query('SELECT id, name FROM clients WHERE id = ANY($1::int[]) ORDER BY LOWER(name)', [ids])).rows : [];
       if (clients.length !== ids.length) return res.status(400).json({ error: 'Unknown client id.' });
     } else if (client_ids != null) {
       return res.status(400).json({ error: "client_ids must be a list of ids or 'all'." });
@@ -6950,7 +6950,7 @@ app.post('/api/reports/:id/send', authMiddleware, requireAdmin, async (req, res)
 // client with recipients, generated and sent like a manual report.
 app.post('/api/reports/run', authMiddleware, requireAdmin, async (req, res) => {
   try {
-    const clients = (await pool.query('SELECT id, name FROM clients ORDER BY id')).rows;
+    const clients = (await pool.query('SELECT id, name FROM clients ORDER BY LOWER(name)')).rows;
     const range = previousReportPeriod();
     const reports = await generateReports({ range, clients, includeAdmin: true, send: true, createdBy: req.user.username, skipClientsWithoutRecipients: true });
     const clientsEmailed = reports.filter(r => r.kind === 'client').length;
