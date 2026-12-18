@@ -1600,7 +1600,8 @@ async function buildExport(req, type, template) {
     clientId ? [clientId] : []
   );
   const rows = def.zoned ? filterByZoneAccess(result.rows, req) : result.rows;
-  const out = [def.columns].concat(rows.map(r => def.columns.map(c => {
+  // INT-12: the zone column is shown as "site" (the importer reads either).
+  const out = [def.columns.map(c => (c === 'zone' ? 'site' : c))].concat(rows.map(r => def.columns.map(c => {
     const v = r[(def.source && def.source[c]) || c];
     if (EXPORT_DATE_COLUMNS.has(c)) return exportDate(v);
     return v !== null && typeof v === 'object' ? JSON.stringify(v) : v ?? '';
@@ -1943,12 +1944,12 @@ app.post('/api/integrations/eest/zones', eestAuth, async (req, res) => {
     const same = (await pool.query('SELECT id, eest_site_id FROM zones WHERE client_id=$1 AND LOWER(TRIM(name))=LOWER($2) LIMIT 1', [clientId, name])).rows[0];
     if (same && !same.eest_site_id) {
       await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2', [siteId, same.id]);
-      await logActivity(clientId, req.user.username, 'Updated', `Zone ${name} linked to its Operations Center site`);
+      await logActivity(clientId, req.user.username, 'Updated', `Site ${name} linked to its Operations Center site`);
       return res.json({ id: same.id, client_id: clientId, name, eest_site_id: siteId });
     }
-    if (same) return res.status(409).json({ error: `Zone ${name} is already linked to another Operations Center site` });
+    if (same) return res.status(409).json({ error: `Site ${name} is already linked to another Operations Center site` });
     const created = (await pool.query('INSERT INTO zones (client_id, name, eest_site_id) VALUES ($1, $2, $3) RETURNING id', [clientId, name, siteId])).rows[0];
-    await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
+    await logActivity(clientId, req.user.username, 'Created', `Site ${name} added`);
     res.json({ id: created.id, client_id: clientId, name, eest_site_id: siteId });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1959,10 +1960,10 @@ app.put('/api/integrations/eest/zones/:id', eestAuth, async (req, res) => {
   const siteId = req.body.eest_site_id ? String(req.body.eest_site_id).trim() : null;
   try {
     const zone = (await pool.query('SELECT id, client_id, name FROM zones WHERE id=$1', [req.params.id])).rows[0];
-    if (!zone) return res.status(404).json({ error: 'Zone not found' });
+    if (!zone) return res.status(404).json({ error: 'Site not found' });
     if (siteId) await pool.query('UPDATE zones SET eest_site_id=NULL WHERE eest_site_id=$1 AND id<>$2', [siteId, zone.id]);
     await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2', [siteId, zone.id]);
-    await logActivity(zone.client_id, req.user.username, 'Updated', `Zone ${zone.name} ${siteId ? 'linked to' : 'unlinked from'} its Operations Center site`);
+    await logActivity(zone.client_id, req.user.username, 'Updated', `Site ${zone.name} ${siteId ? 'linked to' : 'unlinked from'} its Operations Center site`);
     res.json({ id: zone.id, client_id: zone.client_id, name: zone.name, eest_site_id: siteId });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1977,7 +1978,7 @@ app.post('/api/integrations/eest/zones/create', eestAuth, async (req, res) => {
   if (!Number.isInteger(clientId) || clientId <= 0 || !name) return res.status(400).json({ error: 'client_id and name required' });
   try {
     const result = await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING RETURNING *', [clientId, name]);
-    if (result.rows[0]) await logActivity(clientId, req.user.username, 'Created', `Zone ${name} added`);
+    if (result.rows[0]) await logActivity(clientId, req.user.username, 'Created', `Site ${name} added`);
     res.json(result.rows[0] || { client_id: clientId, name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1988,12 +1989,12 @@ async function renameZone(clientId, zoneId, oldName, newName, who) {
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
-    if ((await db.query('SELECT 1 FROM zones WHERE client_id=$1 AND name=$2 AND id<>$3', [clientId, newName, zoneId])).rowCount) throw Object.assign(new Error(`Zone ${newName} already exists`), { status: 409 });
+    if ((await db.query('SELECT 1 FROM zones WHERE client_id=$1 AND name=$2 AND id<>$3', [clientId, newName, zoneId])).rowCount) throw Object.assign(new Error(`Site ${newName} already exists`), { status: 409 });
     await db.query('UPDATE zones SET name=$1 WHERE id=$2', [newName, zoneId]);
     for (const t of [...EEST_ZONE_TABLES, 'other_equipment']) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [newName, clientId, oldName]);
     await db.query('COMMIT');
   } catch (err) { await db.query('ROLLBACK').catch(() => {}); throw err; } finally { db.release(); }
-  await logActivity(clientId, who, 'Updated', `Zone ${oldName} renamed to ${newName}`);
+  await logActivity(clientId, who, 'Updated', `Site ${oldName} renamed to ${newName}`);
 }
 
 // ---- Outbox: calls from CAMS to EEST ----
@@ -2060,7 +2061,7 @@ const EEST_SENDERS = {
     const r = await callEest('POST', '/sites', { cams_client_id: z.client_id, cams_zone_id: z.id, name: z.name });
     if (r && r.eest_site_id) {
       await pool.query('UPDATE zones SET eest_site_id=$1 WHERE id=$2 AND eest_site_id IS NULL', [r.eest_site_id, z.id]);
-      await logActivity(z.client_id, 'CAMS', 'Updated', `Zone ${z.name} sent to Operations Center and linked`);
+      await logActivity(z.client_id, 'CAMS', 'Updated', `Site ${z.name} sent to Operations Center and linked`);
     }
   },
   async sr(ref) {
@@ -4208,7 +4209,7 @@ app.post('/api/clients/:id/demo', authMiddleware, async (req, res) => {
       return res.status(409).json({ error: 'This client already has demo data. Remove it first.' });
     }
     const zones = (await db.query(`SELECT DISTINCT name FROM zones WHERE client_id=$1 AND COALESCE(name, '') <> '' ORDER BY name`, [c.id])).rows.map(r => r.name);
-    if (!zones.length) { await db.query('ROLLBACK'); return res.status(409).json({ error: 'Add a zone to this client first: demo requests go on its real zones.' }); }
+    if (!zones.length) { await db.query('ROLLBACK'); return res.status(409).json({ error: 'Add a site to this client first: demo requests go on its real sites.' }); }
     const now = Date.now();
     const at = days => new Date(now - days * 86400000);
     const hist = (srId, when, msg) => db.query('INSERT INTO sr_history (sr_id,time,msg,created_at) VALUES ($1,$2,$3,$4)', [srId, when.toLocaleTimeString(), msg, when]);
@@ -4360,7 +4361,7 @@ app.delete('/api/zones/:id', authMiddleware, async (req, res) => {
   if (req.user.role !== 'admin' && req.user.role !== 'client_admin') return res.status(403).json({ error: 'Not authorized' });
   try {
     const zone = await pool.query('SELECT client_id FROM zones WHERE id=$1', [req.params.id]);
-    if (!zone.rows[0]) return res.status(404).json({ error: 'Zone not found' });
+    if (!zone.rows[0]) return res.status(404).json({ error: 'Site not found' });
     if (req.user.role === 'client_admin' && zone.rows[0].client_id !== req.user.client_id) return res.status(403).json({ error: 'Not authorized' });
     await pool.query('DELETE FROM zones WHERE id=$1', [req.params.id]);
     res.json({ success: true });
@@ -4707,13 +4708,13 @@ app.put('/api/my-team/:userId/zones', authMiddleware, async (req, res) => {
     const target = await pool.query('SELECT email,client_id,role FROM users WHERE id=$1', [req.params.userId]);
     if (!target.rows[0]) return res.status(404).json({ error: 'User not found' });
     if (req.user.role === 'client_admin' && target.rows[0].client_id !== req.user.client_id) return res.status(404).json({ error: 'User not found' });
-    if (target.rows[0].role !== 'client_user') return res.status(400).json({ error: 'Only sub-users have zone assignments' });
+    if (target.rows[0].role !== 'client_user') return res.status(400).json({ error: 'Only client users have site assignments' });
     await pool.query('DELETE FROM user_zone_access WHERE user_id=$1', [req.params.userId]);
     for (const zoneId of (zone_ids || [])) {
       await pool.query('INSERT INTO user_zone_access (user_id,zone_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [req.params.userId, zoneId]);
     }
     const logClientId = req.user.role === 'admin' ? target.rows[0].client_id : req.user.client_id;
-    await logActivity(logClientId, req.user.username, 'Updated', `Zone access updated for ${target.rows[0].email}`);
+    await logActivity(logClientId, req.user.username, 'Updated', `Site access updated for ${target.rows[0].email}`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
