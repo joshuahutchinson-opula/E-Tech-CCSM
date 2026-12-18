@@ -383,11 +383,13 @@ const EMAIL_PREFS = [
   { key: 'visits', label: 'Maintenance visits and site access requests' },
   { key: 'renewals', label: 'Renewals and expiring warranties/MSAs' },
   { key: 'monthly_report', label: 'Monthly report' },
+  // FEAT-011: "Time to schedule your next service", for clients without an active SLA.
+  { key: 'service_reminders', label: 'Service reminders' },
 ];
 const EMAIL_PREF_KEYS = EMAIL_PREFS.map(p => p.key);
 function emailPrefsOf(u) {
   const admin = u && u.role === 'client_admin';
-  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin };
+  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin, service_reminders: true };
   const saved = (u && u.email_prefs && typeof u.email_prefs === 'object') ? u.email_prefs : {};
   const out = {};
   for (const k of EMAIL_PREF_KEYS) out[k] = typeof saved[k] === 'boolean' ? saved[k] : defaults[k];
@@ -3851,7 +3853,9 @@ app.get('/api/my-client', authMiddleware, async (req, res) => {
   if (!isClientAccount(req)) return res.status(403).json({ error: 'Client accounts only' });
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   try {
-    const result = await pool.query('SELECT id,name,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display FROM clients WHERE id=$1', [req.user.client_id]);
+    // FEAT-011: whether the client has an active Maintenance SLA (labels "Recommended next service due" without one).
+    const result = await pool.query(`SELECT id,name,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,
+      (maintenance_sla AND (sla_end IS NULL OR sla_end >= $2::date)) AS sla_active FROM clients WHERE id=$1`, [req.user.client_id, jamaicaToday()]);
     if (!result.rows[0]) return res.status(404).json({ error: 'Client not found' });
     // The dashboard checks this on every load to decide on the walkthrough.
     const me = await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
@@ -5489,6 +5493,8 @@ const CLIENT_SLA_SCHEMA = [
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_start DATE`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_end DATE`,
   `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sla_interval_months INTEGER NOT NULL DEFAULT 3`,
+  // FEAT-011: one "Time to schedule your next service" email per client per due date (also in migrations/027).
+  `CREATE TABLE IF NOT EXISTS service_nudges_sent (client_id INTEGER NOT NULL, due_date DATE NOT NULL, recipients TEXT, sent_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (client_id, due_date))`,
 ];
 
 // Same statements as migrations/018_client_attention.sql. One row per answer a
@@ -6489,8 +6495,83 @@ async function runExpiryAlerts(now = new Date()) {
   }
 }
 
+// FEAT-011: a client without an active Maintenance SLA gets one short email
+// 7 days before its earliest recommended service date: the sites and devices
+// due, a "Schedule a service" button (a new maintenance request in the portal)
+// and "reply to arrange it". To the client's contact email (set from
+// Operations Center's primary contact), else its client admins; once per
+// client per due date; never for demo clients or anyone who turned
+// "Service reminders" off. No prices.
+const SERVICE_NUDGE_DAYS = 7;
+let serviceNudgesRunning = false;
+const nudgeDate = ymd => { const [y, m, d] = String(ymd).split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }); };
+function buildServiceNudge(sites) {
+  const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
+  const line = s => `<li><b>${escapeHtml(s.site)}</b>: ${s.count} device${s.count === 1 ? '' : 's'}, due ${escapeHtml(nudgeDate(s.due))}</li>`;
+  return `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2937;line-height:1.5;">
+<p>Hello,</p>
+<p>Your next recommended service is coming up:</p>
+<ul>${sites.map(line).join('')}</ul>
+<p><a href="${appUrl}/?schedule=service" style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:6px;font-weight:600;">Schedule a service</a></p>
+<p>Or reply to this email to arrange it.</p>
+<p>E-Tech Systems Support</p>
+</div>`;
+}
+async function runServiceNudges(now = new Date()) {
+  if (!dbConnected || serviceNudgesRunning || jamaicaParts(now).hour < EXPIRY_HOUR) return null;
+  serviceNudgesRunning = true;
+  try {
+    const today = jamaicaToday(now);
+    const union = SERVICE_DUE_TABLES.map(t => `SELECT client_id, zone::text AS zone, to_char(next_service_due,'YYYY-MM-DD') AS due FROM ${t} WHERE next_service_due BETWEEN $1::date AND $1::date + ${SERVICE_NUDGE_DAYS}`).join(' UNION ALL ');
+    const rows = (await pool.query(
+      `SELECT d.client_id, d.zone, d.due FROM (${union}) d JOIN clients c ON c.id = d.client_id
+       WHERE NOT (c.maintenance_sla AND (c.sla_end IS NULL OR c.sla_end >= $1::date)) AND NOT COALESCE(c.portal_demo, false)`, [today])).rows;
+    const byClient = new Map();
+    for (const r of rows) (byClient.get(r.client_id) || byClient.set(r.client_id, []).get(r.client_id)).push(r);
+    let sent = 0;
+    let token = null;
+    for (const [clientId, list] of byClient) {
+      const due = list.map(r => r.due).sort()[0];
+      if ((await pool.query('SELECT 1 FROM service_nudges_sent WHERE client_id=$1 AND due_date=$2', [clientId, due])).rowCount) continue;
+      const c = (await pool.query('SELECT name, email FROM clients WHERE id=$1', [clientId])).rows[0];
+      const contact = normaliseEmails([c && c.email]);
+      const base = contact.length ? contact : (await pool.query("SELECT LOWER(email) AS email FROM users WHERE client_id=$1 AND role='client_admin' AND status='active'", [clientId])).rows.map(u => u.email);
+      const to = await filterByEmailPref(base, 'service_reminders');
+      if (!to.length) continue;
+      if (!token) { token = await getValidGraphToken().catch(() => null); if (!token) return { sent, error: 'Shared mailbox not connected' }; }
+      // Claim before sending, so two instances never both send it.
+      if (!(await pool.query('INSERT INTO service_nudges_sent (client_id, due_date, recipients) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING client_id', [clientId, due, to.join(', ')])).rowCount) continue;
+      const sites = new Map();
+      for (const r of list) {
+        const k = r.zone || 'No site';
+        const s = sites.get(k) || { site: k, count: 0, due: r.due };
+        s.count++; if (r.due < s.due) s.due = r.due;
+        sites.set(k, s);
+      }
+      const html = buildServiceNudge([...sites.values()].sort((a, b) => a.due.localeCompare(b.due) || a.site.localeCompare(b.site)));
+      let ok = 0;
+      for (const addr of to) {
+        try { await postGraphMail(addr, 'Time to schedule your next service', html + await emailPrefsFooter(addr, 'service_reminders'), `Bearer ${token}`); ok++; }
+        catch (err) { console.error(`Service reminder to a contact of client ${clientId} failed:`, err.response?.data?.error?.message || err.message); }
+      }
+      if (!ok) { await pool.query('DELETE FROM service_nudges_sent WHERE client_id=$1 AND due_date=$2', [clientId, due]); continue; }
+      sent++;
+      await logActivity(clientId, 'CAMS', 'Emailed', `Service reminder sent for the service due ${nudgeDate(due)}`);
+    }
+    if (sent) console.log(`✅ Service reminders: ${sent} client(s)`);
+    return { sent };
+  } finally {
+    serviceNudgesRunning = false;
+  }
+}
+
 async function runReportMaintenance() {
   if (!dbConnected) return;
+  try {
+    await runServiceNudges();
+  } catch (err) {
+    console.error('❌ Service reminders failed:', err.message);
+  }
   try {
     await catchUpMonthlyReports();
   } catch (err) {
