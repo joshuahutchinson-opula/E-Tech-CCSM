@@ -392,11 +392,13 @@ const EMAIL_PREFS = [
   { key: 'monthly_report', label: 'Monthly report' },
   // FEAT-011: "Time to schedule your next service", for clients without an active SLA.
   { key: 'service_reminders', label: 'Service reminders' },
+  // INT-13: "Manlift required at Main Warehouse by Jan 12", when raised and 3 days before.
+  { key: 'project_requests', label: 'Things E-Tech needs from you on projects' },
 ];
 const EMAIL_PREF_KEYS = EMAIL_PREFS.map(p => p.key);
 function emailPrefsOf(u) {
   const admin = u && u.role === 'client_admin';
-  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin, service_reminders: true };
+  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin, service_reminders: true, project_requests: true };
   const saved = (u && u.email_prefs && typeof u.email_prefs === 'object') ? u.email_prefs : {};
   const out = {};
   for (const k of EMAIL_PREF_KEYS) out[k] = typeof saved[k] === 'boolean' ? saved[k] : defaults[k];
@@ -2388,6 +2390,52 @@ async function upsertEestDoorPart(d, eestId, clientId, who) {
 // A door part also has part (reader|lock|controller|other) and doors:
 // [{ eest_door_id, name, door_swing, access_type, anti_passback }].
 // Returns one result per device, in order; one failing doesn't stop the rest.
+// INT-13: Operations Center raised something it needs from the client (a constraint shown to them),
+// or it's 3 days before it's needed. Emailed to the client's contact (the client's email, else its
+// active client admins), with their email settings (FEAT-010). Operations Center never sends these
+// for demo projects. Answers which addresses it went to.
+function buildConstraintNotice(b) {
+  const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
+  const when = b.needed_by ? escapeHtml(nudgeDate(b.needed_by)) : '';
+  const reminder = b.kind === 'constraint-reminder';
+  return `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2937;line-height:1.5;">
+<p>Hello,</p>
+<p>${reminder ? `A reminder: for <b>${escapeHtml(b.project_name || 'your project')}</b>, E-Tech needs the following from you${when ? ` by <b>${when}</b>` : ''}.` : `For <b>${escapeHtml(b.project_name || 'your project')}</b>, E-Tech needs the following from you${when ? ` by <b>${when}</b>` : ''}.`}</p>
+<p style="border-left:3px solid #f59e0b;padding:6px 12px;background:#fffbeb;"><b>${escapeHtml(b.title)}</b>${b.site ? `<br>Site: ${escapeHtml(b.site)}` : ''}${b.details ? `<br>${escapeHtml(b.details).replace(/\n/g, '<br>')}` : ''}</p>
+<p>Once it's arranged, mark it arranged on the project in CAMS, or ask us a question there.</p>
+<p><a href="${appUrl}/" style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:6px;font-weight:600;">Open CAMS</a></p>
+<p>E-Tech Systems Support</p>
+</div>`;
+}
+app.post('/api/integrations/eest/client-notices', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const b = req.body || {};
+  const clientId = parseInt(b.client_id, 10);
+  if (!clientId || typeof b.title !== 'string' || !b.title.trim()) return res.status(400).json({ error: 'client_id and title are required' });
+  if (b.kind !== 'constraint-raised' && b.kind !== 'constraint-reminder') return res.status(400).json({ error: 'Unknown notice' });
+  if (b.needed_by != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(b.needed_by))) return res.status(400).json({ error: 'needed_by must be a date' });
+  try {
+    const c = (await pool.query('SELECT id, name, email FROM clients WHERE id=$1', [clientId])).rows[0];
+    if (!c) return res.status(404).json({ error: 'Client not found' });
+    const contact = normaliseEmails([c.email]);
+    const base = contact.length ? contact : (await pool.query("SELECT LOWER(email) AS email FROM users WHERE client_id=$1 AND role='client_admin' AND status='active'", [clientId])).rows.map(u => u.email);
+    const to = await filterByEmailPref(base, 'project_requests');
+    if (!to.length) return res.json({ sentTo: [] });
+    const token = await getValidGraphToken().catch(() => null);
+    if (!token) return res.status(503).json({ error: 'Shared mailbox not connected' });
+    const subject = (b.kind === 'constraint-reminder' ? 'Reminder: ' : 'E-Tech needs something from you: ') + String(b.title).trim().slice(0, 150);
+    const html = buildConstraintNotice({ ...b, title: String(b.title).trim().slice(0, 200), details: typeof b.details === 'string' ? b.details.slice(0, 4000) : '' });
+    const sentTo = [];
+    for (const addr of to) {
+      try { await postGraphMail(addr, subject, html + await emailPrefsFooter(addr, 'project_requests'), `Bearer ${token}`); sentTo.push(addr); }
+      catch (err) { console.error(`Project request email to a contact of client ${clientId} failed:`, err.response?.data?.error?.message || err.message); }
+    }
+    if (!sentTo.length) return res.status(502).json({ error: 'The email could not be sent' });
+    await logActivity(clientId, 'Operations Center', 'Emailed', `${b.kind === 'constraint-reminder' ? 'Reminder' : 'Request'} sent: ${String(b.title).trim().slice(0, 200)}`);
+    res.json({ sentTo });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/integrations/eest/assets', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const devices = Array.isArray(req.body.devices) ? req.body.devices.slice(0, 500) : null;
@@ -2593,7 +2641,7 @@ async function portalProjects(req, fresh) {
   let projects = data.projects || [];
   let zones = null;
   if (req.user.role === 'client_user') {
-    const allowed = new Set((await pool.query('SELECT zone_id FROM user_zone_access WHERE user_id=$1', [req.user.id])).rows.map(r => r.zone_id));
+    const allowed = await loadZoneAccess(req);
     projects = projects.filter(p => p.camsZoneId == null || allowed.has(p.camsZoneId));
     zones = req.user.zones || [];
   }
@@ -2605,8 +2653,17 @@ async function portalProjects(req, fresh) {
     arrivals: (data.arrivals || []).filter(a => ids.has(a.projectId)),
     visits: (data.visits || []).filter(v => !zones || zones.includes(v.site)).map(v => ({ ...v, answer: answers.get(`visit|${v.id}|${v.dueDate}`) || null })),
     installs: (data.installs || []).filter(i => ids.has(i.projectId)).map(i => ({ ...i, answer: answers.get(`access|${i.projectId}|${i.startDate}`) || i.answer || null })),
+    // INT-13: what E-Tech needs from the client; a client user sees their sites' and project-wide ones.
+    needs: (data.needs || []).filter(n => ids.has(n.projectId) && (req.user.role !== 'client_user' || n.camsZoneId == null || zoneAllowed(req, n.camsZoneId))),
   };
 }
+// A client user's sites (user_zone_access), kept on the request once read.
+async function loadZoneAccess(req) {
+  if (req.user.role !== 'client_user') return null;
+  if (!req._zoneAccess) req._zoneAccess = new Set((await pool.query('SELECT zone_id FROM user_zone_access WHERE user_id=$1', [req.user.id])).rows.map(r => r.zone_id));
+  return req._zoneAccess;
+}
+function zoneAllowed(req, zoneId) { return !!req._zoneAccess && req._zoneAccess.has(zoneId); }
 // The client's latest answer to each visit and site access item (FEAT-006).
 async function attentionAnswers(clientId) {
   const m = new Map();
@@ -2677,6 +2734,23 @@ app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
     const c = await portalProjectFor(req, res);
     if (!c) return;
     const p = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}${portalDemoQuery(c)}`);
+    // INT-13: a client user sees only their sites: devices, site progress, requests and orders there
+    // (an order item going nowhere in particular is for client admins, as on the dashboard).
+    const allowed = await loadZoneAccess(req);
+    if (allowed) {
+      const ok = z => z != null && allowed.has(z);
+      p.assets = (p.assets || []).filter(a => ok(a.camsZoneId));
+      p.sites = (p.sites || []).filter(x => ok(x.camsZoneId));
+      p.constraints = (p.constraints || []).filter(k => k.camsZoneId == null || ok(k.camsZoneId));
+      const keptNeeds = new Set(p.constraints.map(k => k.id));
+      p.next = (p.next || []).filter(n => !n.constraintId || keptNeeds.has(n.constraintId));
+      p.orders = (p.orders || []).map(o => ({ ...o, items: (o.items || []).map(i => ({ ...i, places: (i.places || []).filter(pl => ok(pl.camsZoneId)) })).filter(i => i.places.length) })).filter(o => o.items.length);
+      if (p.progress) {
+        const names = new Set(p.sites.map(x => x.name));
+        p.progress = { ...p.progress, areas: (p.progress.areas || []).filter(a => names.has(a.name)) };
+      }
+    }
+    p.orders = (p.orders || []).map(o => ({ ...o, items: (o.items || []).map(i => ({ ...i, places: (i.places || []).map(pl => ({ site: pl.site || null, location: pl.location || null, ...(pl.camsAsset ? { camsAsset: pl.camsAsset } : {}) })) })) }));
     res.json({ ...p, can_decide: req.user.role === 'client_admin' });
   } catch (err) { portalEestError(res, err); }
 });
@@ -2684,6 +2758,55 @@ app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
 // POST { decision: approve|decline, signerName, signature, note, title } —
 // client admins only. EEST records it as its own portal does, as
 // "<name> (via CAMS)".
+// INT-13: the client marks something E-Tech needs from them as arranged (note, date, a file), or
+// asks a question about it. Both go to Operations Center; staff resolve it there.
+async function portalConstraintFor(req, res) {
+  const c = await portalProjectFor(req, res);
+  if (!c) return null;
+  const list = await portalProjects(req);
+  const k = (list.needs || []).find(n => String(n.id) === String(req.params.cid) && String(n.projectId) === String(req.params.id));
+  if (!k) { res.status(404).json({ error: "This request isn't open any more" }); return null; }
+  return { c, k };
+}
+app.post('/api/client-portal/projects/:id/constraints/:cid/arranged', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const b = req.body || {};
+  if (b.date != null && b.date !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(String(b.date))) return res.status(400).json({ error: 'Pick a valid date' });
+  let attachment;
+  if (b.attachment) {
+    const a = b.attachment;
+    if (typeof a.filename !== 'string' || typeof a.data !== 'string' || !a.filename.trim()) return res.status(400).json({ error: 'The attached file could not be read' });
+    if (Math.floor(a.data.length * 3 / 4) > 7 * 1024 * 1024) return res.status(413).json({ error: 'The attached file is too large (7 MB at most)' });
+    attachment = { filename: a.filename.slice(0, 200), data: a.data, mimetype: typeof a.mimetype === 'string' ? a.mimetype.slice(0, 120) : '' };
+  }
+  try {
+    const found = await portalConstraintFor(req, res);
+    if (!found) return;
+    const { c, k } = found;
+    await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/constraints/${encodeURIComponent(req.params.cid)}/arranged${portalDemoQuery(c)}`,
+      { note: typeof b.note === 'string' ? b.note.slice(0, 2000) : '', date: b.date || null, attachment, user: { name: req.user.name || nameFromEmail(req.user.email), email: req.user.email } });
+    clearPortalCache(c.eest_client_id);
+    await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Marked arranged: ${String(k.title).slice(0, 200)} (Operations Center project)`);
+    res.json({ success: true });
+  } catch (err) { portalEestError(res, err); }
+});
+app.post('/api/client-portal/projects/:id/constraints/:cid/question', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const question = typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 2000) : '';
+  if (!question) return res.status(400).json({ error: 'Type your question' });
+  try {
+    const found = await portalConstraintFor(req, res);
+    if (!found) return;
+    const { c, k } = found;
+    await callEest('POST', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/constraints/${encodeURIComponent(req.params.cid)}/question${portalDemoQuery(c)}`,
+      { question, user: { name: req.user.name || nameFromEmail(req.user.email), email: req.user.email } });
+    await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Asked E-Tech about: ${String(k.title).slice(0, 200)}`);
+    res.json({ success: true });
+  } catch (err) { portalEestError(res, err); }
+});
+
 app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMiddleware, async (req, res) => {
   if (!portalClientOnly(req, res)) return;
   if (req.user.role !== 'client_admin') return res.status(403).json({ error: 'Only client admins can approve or decline change orders' });
