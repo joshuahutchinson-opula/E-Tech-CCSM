@@ -179,6 +179,9 @@ pool.connect((err, client, release) => {
       // Once per client: its logos go to its linked EEST client (INT-7).
       .then(() => pool.query("UPDATE clients SET logos_sent_eest = true WHERE eest_client_id IS NOT NULL AND NOT logos_sent_eest RETURNING id"))
       .then(r => r.rows.forEach(c => queueEest('client-logos', c.id)))
+      // INT-17: once, the repo's logo files are saved as their clients' logos, and every linked
+      // client's logos go to Operations Center again.
+      .then(() => moveRepoLogosToDb())
       .catch(e => console.error('❌ Could not add clients.logo_keep_colours:', e.message));
     // First-login walkthrough (also in migrations/005). NULL = not done yet.
     pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarded_at TIMESTAMP')
@@ -4069,6 +4072,59 @@ function cleanLogoDisplay(v) {
 
 // The logo set EEST and CAMS keep in step (latest change wins, on logos_updated_at).
 const LOGO_SYNC_KEYS = { full: 'logo_full_url', full_dark: 'logo_full_dark_url', icon: 'logo_url', icon_dark: 'logo_dark_url' };
+// INT-17: client logos that are still files in this repo (logo-<slug>.png icon, logo-<slug>full.png
+// full; slug = the name lower-cased, letters and digits only). Once, each client's files are found by
+// its current name (its code since INT-9), its former names and its full name, and saved as its
+// logos where it has none (the client's own uploads are never replaced). The stamp stays as it was,
+// so a logo already set in Operations Center still wins there. The files stay in the repo. Every
+// match, and any file that matched no client, goes on the activity log; then every linked client's
+// logos are queued for Operations Center (retried until sent). logo-light.png is CAMS's own logo.
+const REPO_LOGO_NOT_CLIENTS = new Set(['light']);
+const logoSlug = n => String(n || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+async function clientFormerNames() {
+  const renames = (await pool.query("SELECT detail FROM activity_log WHERE detail LIKE 'Client % renamed to %' ORDER BY created_at, id")).rows
+    .map(r => /^Client (.+) renamed to (.+)$/.exec(r.detail)).filter(Boolean).map(m => ({ from: m[1], to: m[2] }));
+  return name => {
+    const out = [];
+    let cur = name;
+    for (let i = renames.length - 1; i >= 0 && out.length < 20; i--) if (renames[i].to === cur && !out.includes(renames[i].from) && renames[i].from !== name) { out.unshift(renames[i].from); cur = renames[i].from; }
+    return out;
+  };
+}
+async function moveRepoLogosToDb() {
+  if (!dbConnected) return null;
+  // The table is also made with the camera login columns, which may not have run yet.
+  await pool.query('CREATE TABLE IF NOT EXISTS one_time_steps (name TEXT PRIMARY KEY, ran_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+  const claim = await pool.query("INSERT INTO one_time_steps (name) VALUES ('int17_repo_logos') ON CONFLICT (name) DO NOTHING RETURNING name");
+  if (!claim.rowCount) return null;
+  const files = fs.readdirSync(__dirname).filter(f => /^logo-[a-z0-9]+\.png$/.test(f));
+  const read = f => { try { const b = fs.readFileSync(path.join(__dirname, f)); return b.length <= CLIENT_LOGO_MAX_BYTES ? 'data:image/png;base64,' + b.toString('base64') : null; } catch { return null; } };
+  const formerOf = await clientFormerNames();
+  const clients = (await pool.query('SELECT id, name, full_name, logo_url, logo_full_url FROM clients ORDER BY LOWER(name)')).rows;
+  const used = new Set(), matches = [];
+  for (const c of clients) {
+    const slugs = [...new Set([c.name, ...formerOf(c.name).reverse(), c.full_name].map(logoSlug).filter(Boolean))];
+    const pick = suffix => { for (const sl of slugs) { const f = 'logo-' + sl + suffix + '.png'; if (files.includes(f)) return f; } return null; };
+    const iconFile = pick(''), fullFile = pick('full');
+    [iconFile, fullFile].filter(Boolean).forEach(f => used.add(f));
+    const sets = [], params = [c.id], took = [];
+    if (iconFile && !c.logo_url) { const d = read(iconFile); if (d) { params.push(d); sets.push('logo_url=$' + params.length); took.push(iconFile); } }
+    if (fullFile && !c.logo_full_url) { const d = read(fullFile); if (d) { params.push(d); sets.push('logo_full_url=$' + params.length); took.push(fullFile); } }
+    if (!sets.length) continue;
+    await pool.query('UPDATE clients SET ' + sets.join(', ') + ' WHERE id=$1', params);
+    matches.push(c.name + ': ' + took.join(', '));
+    await logActivity(c.id, 'CAMS', 'Updated', 'Client ' + c.name + ' logos saved from the repo files ' + took.join(', ') + ' (INT-17)');
+  }
+  const unmatched = files.filter(f => !used.has(f) && !REPO_LOGO_NOT_CLIENTS.has(f.slice(5, -4)));
+  const linked = (await pool.query('SELECT id FROM clients WHERE eest_client_id IS NOT NULL')).rows;
+  for (const c of linked) queueEest('client-logos', c.id);
+  const summary = 'INT-17 logos: ' + (matches.length ? 'saved ' + matches.join('; ') : 'no repo logo files needed saving') + '. ' +
+    (unmatched.length ? 'Matched no client: ' + unmatched.join(', ') + '.' : 'Every client logo file matched a client.') +
+    ' Logos of ' + linked.length + ' linked client' + (linked.length === 1 ? '' : 's') + ' queued for Operations Center.';
+  await logActivity(1, 'CAMS', 'Updated', summary);
+  console.log('✅ ' + summary);
+  return { matches, unmatched, queued: linked.length };
+}
 const clientLogosOut = r => ({
   ...Object.fromEntries(Object.entries(LOGO_SYNC_KEYS).map(([k, col]) => [k, r[col] || null])),
   display: r.logo_display || null,
