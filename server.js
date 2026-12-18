@@ -3859,7 +3859,7 @@ app.get('/api/clients', authMiddleware, async (req, res) => {
     const byClient = {};
     for (const u of (await pool.query("SELECT client_id, role, email_prefs FROM users WHERE status='active'")).rows) (byClient[u.client_id] = byClient[u.client_id] || []).push(emailPrefsOf(u));
     const gaps = id => (byClient[id] || []).length ? EMAIL_PREFS.filter(p => byClient[id].every(x => !x[p.key])).map(p => p.label) : [];
-    res.json(result.rows.map(r => ({ ...r, email_gaps: gaps(r.id), users_url: ops && r.eest_client_id ? `${ops}/clients/${encodeURIComponent(r.eest_client_id)}?tab=users` : (ops ? `${ops}/clients` : '') })));
+    res.json(result.rows.map(r => ({ ...r, email_gaps: gaps(r.id), users_url: ops && r.eest_client_id ? `${ops}/clients/${encodeURIComponent(r.eest_client_id)}?tab=users` : (ops ? `${ops}/clients` : ''), edit_url: ops ? (r.eest_client_id ? `${ops}/clients/${encodeURIComponent(r.eest_client_id)}?view=clients` : `${ops}/clients?view=cams`) : '' })));
   } catch (err) { res.json([]); }
 });
 
@@ -4145,81 +4145,12 @@ async function applyEestLogos(db, clientId, logos) {
   return r.rowCount > 0;
 }
 
-app.post('/api/clients', authMiddleware, async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
-  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
-  const { name, email, phone, address } = req.body;
-  const badLogo = invalidClientLogo(req.body);
-  if (badLogo) return res.status(400).json({ error: badLogo });
-  try {
-    const display = req.body.logo_display ? cleanLogoDisplay(req.body.logo_display) : null;
-    const anyLogo = LOGO_FIELDS.some(k => req.body[k]) || !!display;
-    const result = await pool.query(`INSERT INTO clients (name,email,phone,address,logo_url,logo_full_url,logo_keep_colours,logo_dark_url,logo_full_dark_url,logo_display,logos_updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,${anyLogo ? 'CURRENT_TIMESTAMP' : 'NULL'}) RETURNING *`,
-      [name,email ?? null,phone,address,req.body.logo_url||null,req.body.logo_full_url||null,req.body.logo_keep_colours === true,req.body.logo_dark_url||null,req.body.logo_full_dark_url||null,display ? JSON.stringify(display) : null]);
-    await logActivity(1, req.user.username, 'Created', 'Client ' + name + ' added');
-    queueEest('client', result.rows[0].id);
-    res.json(result.rows[0]);
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.put('/api/clients/:name', authMiddleware, async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
-  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
-  const { name } = req.params;
-  const { email, phone, address } = req.body;
-  const badLogo = invalidClientLogo(req.body);
-  if (badLogo) return res.status(400).json({ error: badLogo });
-  const newName = typeof req.body.name === 'string' ? req.body.name.trim() : req.body.name;
-  if (newName !== undefined && !newName) return res.status(400).json({ error: 'Client name is required' });
-  const renaming = typeof newName === 'string' && newName !== name;
-  // Email and logos only change when their key is in the body, so a normal
-  // edit never wipes them.
-  const sets = ['phone=$1', 'address=$2'], params = [phone||'', address||''];
-  if (Object.prototype.hasOwnProperty.call(req.body, 'email')) { params.push(email||''); sets.push(`email=$${params.length}`); }
-  for (const key of LOGO_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(req.body, key)) { params.push(req.body[key] || null); sets.push(`${key}=$${params.length}`); }
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body, 'logo_keep_colours')) { params.push(req.body.logo_keep_colours === true); sets.push(`logo_keep_colours=$${params.length}`); }
-  // INT-7: display per theme; any logo change is stamped and goes to EEST.
-  if (Object.prototype.hasOwnProperty.call(req.body, 'logo_display')) { const d = req.body.logo_display ? cleanLogoDisplay(req.body.logo_display) : null; params.push(d ? JSON.stringify(d) : null); sets.push(`logo_display=$${params.length}`); }
-  const logosChanged = [...LOGO_FIELDS, 'logo_display'].some(k => Object.prototype.hasOwnProperty.call(req.body, k));
-  if (logosChanged) sets.push('logos_updated_at=CURRENT_TIMESTAMP');
-  if (renaming) { params.push(newName); sets.push(`name=$${params.length}`); }
-  params.push(name);
-  // A rename also moves SRs that store the client by name, in one transaction.
-  const db = await pool.connect();
-  try {
-    await db.query('BEGIN');
-    if (renaming) {
-      const taken = await db.query('SELECT 1 FROM clients WHERE LOWER(name)=LOWER($1) AND name<>$2 LIMIT 1', [newName, name]);
-      if (taken.rowCount) { await db.query('ROLLBACK'); return res.status(409).json({ error: 'Another client already has that name' }); }
-    }
-    const result = await db.query(`UPDATE clients SET ${sets.join(',')},updated_at=CURRENT_TIMESTAMP WHERE name=$${params.length} RETURNING *`, params);
-    if (result.rowCount === 0) { await db.query('ROLLBACK'); return res.status(404).json({ error: 'Client not found' }); }
-    if (renaming) await db.query('UPDATE service_requests SET client=$1 WHERE client=$2', [newName, name]);
-    await db.query('COMMIT');
-    await logActivity(1, req.user.username, 'Updated', renaming ? `Client ${name} renamed to ${newName}` : 'Client ' + name + ' updated');
-    if (logosChanged) queueEest('client-logos', result.rows[0].id);
-    res.json(result.rows[0]);
-  } catch (err) {
-    await db.query('ROLLBACK').catch(() => {});
-    if (err.code === '23505') return res.status(409).json({ error: 'Another client already has that name' });
-    res.status(500).json({ error: err.message });
-  } finally { db.release(); }
-});
-
-app.delete('/api/clients/:name', authMiddleware, async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
-  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
-  const { name } = req.params;
-  try {
-    const result = await pool.query('DELETE FROM clients WHERE name=$1', [name]);
-    if (result.rowCount === 0) return res.status(404).json({ error: 'Client not found' });
-    await logActivity(1, req.user.username, 'Deleted', 'Client ' + name + ' deleted');
-    res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+// FEAT-016: Operations Center owns clients. The CAMS app cannot add, edit or delete them; they arrive
+// and change through the integration (PUT /api/integrations/eest/clients/:id), which is separate.
+const CLIENTS_MANAGED_IN_EEST = 'Clients are managed in Operations Center';
+app.post('/api/clients', authMiddleware, (req, res) => res.status(403).json({ error: CLIENTS_MANAGED_IN_EEST }));
+app.put('/api/clients/:name', authMiddleware, (req, res) => res.status(403).json({ error: CLIENTS_MANAGED_IN_EEST }));
+app.delete('/api/clients/:name', authMiddleware, (req, res) => res.status(403).json({ error: CLIENTS_MANAGED_IN_EEST }));
 
 // ---- Demo data (FEAT-007) ----
 // About eight demo service requests across the client's real zones and
