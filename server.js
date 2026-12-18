@@ -210,6 +210,10 @@ pool.connect((err, client, release) => {
       .then(() => { console.log('✅ Client SLA columns ready'); return Promise.all([queueServiceDueIfNeeded(), queueRenewalsIfNeeded()]); })
       .then(() => runEestOutbox())
       .catch(e => console.error('❌ Could not set up the EEST link:', e.message));
+    // FEAT-012: software has a site, like every other asset (also in migrations/028).
+    runSchema(['ALTER TABLE software ADD COLUMN IF NOT EXISTS zone TEXT'])
+      .then(() => console.log('✅ Software site column ready'))
+      .catch(e => console.error('❌ Could not add the software site column:', e.message));
     // R1: the Other equipment asset tab (also in migrations/024).
     runSchema(OTHER_EQUIPMENT_SCHEMA)
       .then(() => console.log('✅ Other equipment table ready'))
@@ -666,6 +670,12 @@ function filterByZoneAccess(rows, req) {
   if (req.user.role !== 'client_user' || !req.user.zones) return rows;
   return rows.filter(r => req.user.zones.includes(r.zone));
 }
+// FEAT-012: software has a site now, but a site-limited client user also keeps seeing software with
+// no site (everything they could see before).
+function filterSoftwareAccess(rows, req) {
+  if (req.user.role !== 'client_user' || !req.user.zones) return rows;
+  return rows.filter(r => !r.zone || req.user.zones.includes(r.zone));
+}
 
 // client_admin/client_user may update an asset's status and comments only —
 // the same thing the old shared client logins could do. Every other field
@@ -686,14 +696,13 @@ async function blockAssetEdit(req, res, next) {
   req.body = { status: req.body?.status, comments: req.body?.comments };
 
   try {
-    // Software has no zone: its client sees all of it (GET /api/software), so only the client is checked.
-    const zoned = table !== 'software';
-    const result = await pool.query(`SELECT client_id${zoned ? ', zone' : ''} FROM ${table} WHERE id=$1`, [req.params.id]);
+    // FEAT-012: software has a site too; software with no site stays open to all the client's users.
+    const result = await pool.query(`SELECT client_id, zone FROM ${table} WHERE id=$1`, [req.params.id]);
     const asset = result.rows[0];
     if (!asset || asset.client_id !== req.user.client_id) {
       return res.status(404).json({ error: 'Asset not found' });
     }
-    if (zoned && req.user.role === 'client_user' && !(req.user.zones || []).includes(asset.zone)) {
+    if (req.user.role === 'client_user' && !(table === 'software' && !asset.zone) && !(req.user.zones || []).includes(asset.zone)) {
       return res.status(404).json({ error: 'Asset not found' });
     }
     next();
@@ -1161,8 +1170,8 @@ app.post('/api/import/software', authMiddleware, async (req, res) => {
     const clientIds = await validateImportClients(software, res);
     if (!clientIds) return;
     for (const [idx, sw] of software.entries()) {
-      await pool.query(`INSERT INTO software (client_id, name, vendor, version, license_type, status, expiry_date, warranty_expiry, comments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [clientIds[idx], sw.name||'', sw.vendor||'', sw.version||'', sw.license_type||'', sw.status||'Good', sw.msa_start||sw.expiry_date||null, sw.msa_expires||sw.warranty_expiry||null, sw.comments||'']);
+      await pool.query(`INSERT INTO software (client_id, name, vendor, version, license_type, status, expiry_date, warranty_expiry, comments, zone) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [clientIds[idx], sw.name||'', sw.vendor||'', sw.version||'', sw.license_type||'', sw.status||'Good', sw.msa_start||sw.expiry_date||null, sw.msa_expires||sw.warranty_expiry||null, sw.comments||'', String(sw.zone||'').trim().slice(0, 100)||null]);
       imported++;
     }
     const { clientIdForLog, clientLabel } = await describeClientsForLog(software);
@@ -1452,7 +1461,7 @@ app.get('/api/software', authMiddleware, async (req, res) => {
     const query = clientId ? 'SELECT * FROM software WHERE client_id=$1 ORDER BY name' : 'SELECT * FROM software ORDER BY name';
     const params = clientId ? [clientId] : [];
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    res.json(filterSoftwareAccess(result.rows, req));
   } catch (err) { res.json([]); }
 });
 
@@ -1461,7 +1470,7 @@ app.get('/api/software', authMiddleware, async (req, res) => {
 app.put('/api/software/:id', authMiddleware, blockAssetEdit, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const { id } = req.params;
-  const { name, vendor, version, license_type, status, expiry_date, warranty_expiry, comments } = req.body;
+  const { name, vendor, version, license_type, status, expiry_date, warranty_expiry, comments, zone } = req.body;
   try {
     const userClientId = req.user.role === 'admin' ? null : req.user.client_id;
     const asset = (await pool.query('SELECT name, client_id FROM software WHERE id=$1', [id])).rows[0];
@@ -1475,12 +1484,15 @@ app.put('/api/software/:id', authMiddleware, blockAssetEdit, async (req, res) =>
     if (name !== undefined && !String(name).trim()) return res.status(400).json({ error: 'Name is required' });
     const day = (v) => (v ? String(v).slice(0, 10) : null);
     // The MSA dates change only when sent (an empty value clears one), so a comments-only save keeps them.
-    const params = [name, vendor, version, license_type, status, day(expiry_date), day(warranty_expiry), comments, id, expiry_date !== undefined, warranty_expiry !== undefined];
+    // FEAT-012: zone (the site) changes only when sent; an empty value means no site.
+    const params = [name, vendor, version, license_type, status, day(expiry_date), day(warranty_expiry), comments, id, expiry_date !== undefined, warranty_expiry !== undefined,
+      zone !== undefined, zone === undefined ? null : (String(zone || '').trim().slice(0, 100) || null)];
     if (userClientId) params.push(userClientId);
     await pool.query(
       `UPDATE software SET name=COALESCE($1,name),vendor=COALESCE($2,vendor),version=COALESCE($3,version),license_type=COALESCE($4,license_type),status=COALESCE($5,status),
-        expiry_date=CASE WHEN $10::boolean THEN $6 ELSE expiry_date END,warranty_expiry=CASE WHEN $11::boolean THEN $7 ELSE warranty_expiry END,comments=COALESCE($8,comments),updated_at=CURRENT_TIMESTAMP
-       WHERE id=$9${userClientId ? ' AND client_id=$12' : ''}`, params);
+        expiry_date=CASE WHEN $10::boolean THEN $6 ELSE expiry_date END,warranty_expiry=CASE WHEN $11::boolean THEN $7 ELSE warranty_expiry END,comments=COALESCE($8,comments),
+        zone=CASE WHEN $12::boolean THEN $13 ELSE zone END,updated_at=CURRENT_TIMESTAMP
+       WHERE id=$9${userClientId ? ' AND client_id=$14' : ''}`, params);
     await logActivity(asset.client_id || userClientId || 1, req.user.username, 'Updated', `Software ${asset.name || id} updated (${assetClient})`);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1551,7 +1563,7 @@ const EXPORT_TYPES = {
   stations: { table: 'stations', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','apps','ip_address','install_date','warranty_expiry','next_service_due'] },
   monitors: { table: 'monitors', order: 'zone,name', zoned: true, columns: ['name','zone','status','make','model','size','install_date','warranty_expiry','next_service_due'] },
   other_equipment: { table: 'other_equipment', order: 'zone,name', zoned: true, file: 'other-equipment', columns: ['name','zone','type','make','model','serial','ip_address','mac_address','warranty_expiry','comments'] },
-  software: { table: 'software', order: 'name', zoned: false, columns: ['name','vendor','version','license_type','status','msa_start','msa_expires','comments'],
+  software: { table: 'software', order: 'zone,name', zoned: 'software', columns: ['name','zone','vendor','version','license_type','status','msa_start','msa_expires','comments'],
     // Shown as MSA Start / MSA Expires; the columns are still expiry_date / warranty_expiry.
     source: { msa_start: 'expiry_date', msa_expires: 'warranty_expiry' } },
   servicerequests: { table: 'service_requests', order: 'created_at DESC', zoned: false, file: 'service-requests', where: 'NOT is_demo', columns: ['sr_id','client','site','subject','category','priority','assigned_to','status','notes','received'] },
@@ -1601,7 +1613,7 @@ async function buildExport(req, type, template) {
     `SELECT * FROM ${def.table}${conds.length ? ' WHERE ' + conds.join(' AND ') : ''} ORDER BY ${def.order}`,
     clientId ? [clientId] : []
   );
-  const rows = def.zoned ? filterByZoneAccess(result.rows, req) : result.rows;
+  const rows = def.zoned === 'software' ? filterSoftwareAccess(result.rows, req) : def.zoned ? filterByZoneAccess(result.rows, req) : result.rows;
   // INT-12: the zone column is shown as "site" (the importer reads either).
   const out = [def.columns.map(c => (c === 'zone' ? 'site' : c))].concat(rows.map(r => def.columns.map(c => {
     const v = r[(def.source && def.source[c]) || c];
@@ -1993,7 +2005,7 @@ async function renameZone(clientId, zoneId, oldName, newName, who) {
     await db.query('BEGIN');
     if ((await db.query('SELECT 1 FROM zones WHERE client_id=$1 AND name=$2 AND id<>$3', [clientId, newName, zoneId])).rowCount) throw Object.assign(new Error(`Site ${newName} already exists`), { status: 409 });
     await db.query('UPDATE zones SET name=$1 WHERE id=$2', [newName, zoneId]);
-    for (const t of [...EEST_ZONE_TABLES, 'other_equipment']) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [newName, clientId, oldName]);
+    for (const t of [...EEST_ZONE_TABLES, 'other_equipment', 'software']) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [newName, clientId, oldName]);
     await db.query('COMMIT');
   } catch (err) { await db.query('ROLLBACK').catch(() => {}); throw err; } finally { db.release(); }
   await logActivity(clientId, who, 'Updated', `Site ${oldName} renamed to ${newName}`);
@@ -2224,8 +2236,8 @@ async function upsertEestDevice(d, who) {
   const fields = d.fields || {};
   const values = {};
   for (const c of cols) values[c] = eestValue(c, fields[c]);
-  // Software has no zone.
-  if (type !== 'software') values.zone = await eestZoneFor(d, clientId);
+  // FEAT-012: software keeps its site too, when it has one.
+  values.zone = await eestZoneFor(d, clientId);
   values.client_id = String(clientId);
   const src = d.source || {};
   const installedOn = eestValue('install_date', src.installed_on) || null;
@@ -4339,7 +4351,7 @@ app.get('/api/zones/discover', authMiddleware, async (req, res) => {
   const clientId = req.user.role === 'admin' ? req.query.client_id : req.user.client_id;
   if (!clientId) return res.status(400).json({ error: 'client_id required' });
   try {
-    const tables = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors', 'other_equipment'];
+    const tables = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors', 'other_equipment', 'software'];
     const unionQuery = tables.map(t => `SELECT DISTINCT zone FROM ${t} WHERE client_id=$1 AND zone IS NOT NULL AND zone <> ''`).join(' UNION ');
     const result = await pool.query(unionQuery, [clientId]);
     res.json(result.rows.map(r => r.zone).sort());
