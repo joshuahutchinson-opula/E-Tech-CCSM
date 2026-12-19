@@ -200,6 +200,10 @@ pool.connect((err, client, release) => {
     runSchema(SERVICE_DUE_SCHEMA)
       .then(() => console.log('✅ Next service due columns ready'))
       .catch(e => console.error('❌ Could not add next service due columns:', e.message));
+    // FEAT-020: what each client user hid from Needs your attention (also in migrations/031).
+    runSchema(DISMISS_SCHEMA)
+      .then(() => console.log('✅ Hidden attention items ready'))
+      .catch(e => console.error('❌ Could not set up hidden attention items:', e.message));
     // FEAT-014: the client admin's Activity page (also in migrations/030).
     runSchema(ACTIVITY_SCHEMA)
       .then(() => classifyOldActivity())
@@ -324,6 +328,18 @@ const ACTIVITY_SCHEMA = [
   `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS ip_masked TEXT`,
   `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS device TEXT`,
   `CREATE INDEX IF NOT EXISTS activity_log_client_created_idx ON activity_log (client_id, created_at DESC)`,
+];
+// FEAT-020: an item a client user hid with × on Needs your attention / Needs from you, and its
+// version when they did (the item's dates, its latest message): anything new changes the
+// version and the item shows again. Hiding answers nothing; E-Tech still sees it as waiting.
+const DISMISS_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS portal_dismissals (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_key TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '',
+    dismissed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, item_key)
+  )`,
 ];
 const activityContext = new AsyncLocalStorage();
 
@@ -3045,6 +3061,10 @@ app.post('/api/integrations/eest/client-notices', eestAuth, async (req, res) => 
   try {
     const c = (await pool.query('SELECT id, name, email FROM clients WHERE id=$1', [clientId])).rows[0];
     if (!c) return res.status(404).json({ error: 'Client not found' });
+    // FEAT-020: a reminder brings the request back for everyone at the client who hid it.
+    if (b.kind === 'constraint-reminder' && typeof b.constraint_id === 'string' && b.constraint_id) {
+      await pool.query('DELETE FROM portal_dismissals WHERE item_key=$1 AND user_id IN (SELECT id FROM users WHERE client_id=$2)', ['need:' + b.constraint_id.slice(0, 100), clientId]);
+    }
     const contact = normaliseEmails([c.email]);
     const base = contact.length ? contact : (await pool.query("SELECT LOWER(email) AS email FROM users WHERE client_id=$1 AND role='client_admin' AND status='active'", [clientId])).rows.map(u => u.email);
     const to = await filterByEmailPref(base, pref);
@@ -3503,6 +3523,28 @@ app.get('/api/client-portal/projects/:id/handover/:kind', authMiddleware, async 
     if (!(await isDemoPortalProject(req, c))) await logActivity(req.user.client_id, req.user.email, 'Download', `Downloaded the handover pack (${req.params.kind === 'pdf' ? 'PDF' : 'all, ZIP'})${d.filename ? ': ' + String(d.filename).slice(0, 200) : ''}`);
     res.json({ url, filename: d.filename });
   } catch (err) { portalEestError(res, err); }
+});
+
+// FEAT-020: the items this user hid, as { key: version }; POST { key, version } hides one.
+app.get('/api/client-portal/dismissed', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.json({});
+  try {
+    const rows = (await pool.query('SELECT item_key, version FROM portal_dismissals WHERE user_id=$1', [req.user.id])).rows;
+    res.json(Object.fromEntries(rows.map(r => [r.item_key, r.version])));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/client-portal/dismissed', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const b = req.body || {};
+  const key = typeof b.key === 'string' ? b.key.trim() : '', version = typeof b.version === 'string' ? b.version.slice(0, 200) : '';
+  if (!/^(co|need|sr|visit|access|quote|maint):.{1,200}$/.test(key)) return res.status(400).json({ error: 'Unknown item' });
+  try {
+    await pool.query(`INSERT INTO portal_dismissals (user_id, item_key, version) VALUES ($1, $2, $3)
+      ON CONFLICT (user_id, item_key) DO UPDATE SET version = EXCLUDED.version, dismissed_at = CURRENT_TIMESTAMP`, [req.user.id, key, version]);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // A shared project document: EEST's short-lived signed link.
