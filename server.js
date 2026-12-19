@@ -2158,6 +2158,31 @@ const EXPORT_TYPES = {
   servicerequests: { table: 'service_requests', order: 'created_at DESC', zoned: false, file: 'service-requests', where: 'NOT is_demo', columns: ['sr_id','client','site','subject','category','priority','assigned_to','status','notes','received'] },
 };
 const EXPORT_LINK_TTL_MS = 60 * 1000;
+// INT-22: what each export is, in its file name.
+const EXPORT_LABELS = { cameras: 'Cameras', doors: 'Doors', servers: 'Servers', switches: 'Switches', storage: 'Storage', intrusion: 'Intrusion', stations: 'Stations', monitors: 'Monitors', other_equipment: 'Other equipment', software: 'Software', servicerequests: 'Service requests' };
+
+// INT-22 (the same rule as Operations Center's lib/fileNames.ts): every download is named
+//   <Client code> - <What it is> - <Project or site, when it's about one> - <YYYY-MM-DD>.<ext>
+// "E-Tech" when no client is involved, "(Demo)" after the code for demo data, "(filtered)" for
+// filtered exports. Characters not allowed in file names are removed; kept under ~150 characters.
+function cleanNamePart(s) {
+  return String(s ?? '').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '');
+}
+function jamaicaDay(d = new Date()) { return d.toLocaleDateString('en-CA', { timeZone: 'America/Jamaica' }); }
+function buildFileName({ client, demo, what, subject, filtered, date, ext }) {
+  const room = 150 - String(ext).length - 1;
+  const who = cleanNamePart(client) ? cleanNamePart(client) + (demo ? ' (Demo)' : '') : 'E-Tech';
+  let w = cleanNamePart(what) || 'Export', sub = cleanNamePart(subject);
+  if (filtered) { if (sub) sub += ' (filtered)'; else w += ' (filtered)'; }
+  const day = date === null ? '' : cleanNamePart(date === undefined ? jamaicaDay() : date);
+  const base = [who, w, sub, day].filter(Boolean).join(' - ');
+  return base.slice(0, room).trim() + '.' + ext;
+}
+// Both forms, so names with accents survive (RFC 6266).
+function contentDisposition(filename, inline = false) {
+  const ascii = String(filename).replace(/[^\x20-\x7e]/g, '-').replace(/["\\]/g, '');
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+}
 const exportLinks = new Map(); // token -> { type, template, filename, csv, expires }
 const EXPORT_DATE_COLUMNS = new Set(['warranty', 'warranty_expiry', 'controller_warranty_expiry', 'reader_warranty_expiry', 'lock_warranty_expiry', 'install_date', 'expiry_date', 'msa_start', 'msa_expires', 'date_cleaned', 'received', 'next_service_due']);
 const exportJamaicaDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -2193,8 +2218,8 @@ function csvFile(rows) {
 
 async function buildExport(req, type, template) {
   const def = EXPORT_TYPES[type];
-  const file = def.file || type;
-  if (template) return { filename: file + '-template.csv', csv: csvFile([def.columns]), rows: 0 };
+  const what = EXPORT_LABELS[type] || type;
+  if (template) return { filename: buildFileName({ what: what + ' import template', date: null, ext: 'csv' }), csv: csvFile([def.columns]), rows: 0 };
   let clientId = req.user.role === 'admin' ? null : req.user.client_id;
   if (!clientId && !isClientAccount(req) && /^\d+$/.test(String(req.query.client_id || ''))) clientId = Number(req.query.client_id);
   const conds = [clientId && 'client_id=$1', def.where].filter(Boolean);
@@ -2209,13 +2234,14 @@ async function buildExport(req, type, template) {
     if (EXPORT_DATE_COLUMNS.has(c)) return exportDate(v);
     return v !== null && typeof v === 'object' ? JSON.stringify(v) : v ?? '';
   })));
-  const suffix = clientId ? '-' + String(await getClientNameById(clientId)).toLowerCase().replace(/[^a-z0-9]+/g, '') : '';
-  return { filename: file + suffix + '-export.csv', csv: csvFile(out), rows: rows.length };
+  // The client's code (its CAMS name, INT-9); all clients: "E-Tech".
+  const client = clientId ? await getClientNameById(clientId) : null;
+  return { filename: buildFileName({ client, what, ext: 'csv' }), csv: csvFile(out), rows: rows.length };
 }
 
 function sendCsv(res, filename, csv) {
   res.set('Content-Type', 'text/csv; charset=utf-8');
-  res.set('Content-Disposition', `attachment; filename="${filename}"`);
+  res.set('Content-Disposition', contentDisposition(filename));
   res.set('Cache-Control', 'no-store');
   res.send(csv);
 }
@@ -5648,7 +5674,11 @@ app.get('/api/activity', authMiddleware, async (req, res) => {
     if (csv) {
       const when = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
       await logActivity(req.user.client_id, req.user.email, 'Download', `Exported the activity log as CSV (${out.length} entr${out.length === 1 ? 'y' : 'ies'})`);
-      return sendCsv(res, `cams-activity-${new Date().toISOString().slice(0, 10)}.csv`,
+      // INT-22: "<code> - Activity log - <from> to <to>.csv" ("(filtered)" for a person, type or search).
+      const from = dayParam(q.from) ? q.from : null, to = dayParam(q.to) ? q.to : null;
+      const range = from ? `${from} to ${to || jamaicaDay()}` : (to ? `up to ${to}` : undefined);
+      const filtered = !!(/^\d+$/.test(String(q.person || '')) || ACTIVITY_TYPES[q.type] || (typeof q.q === 'string' && q.q.trim()));
+      return sendCsv(res, buildFileName({ client: await getClientNameById(req.user.client_id), what: 'Activity log', filtered, date: range, ext: 'csv' }),
         csvFile([['When (Jamaica)', 'Who', 'Type', 'What', 'Device', 'IP (masked)']].concat(out.map(r => [when.format(new Date(r.at)), r.who, r.type, r.what, r.device || '', r.ip || '']))));
     }
     const people = (await pool.query(
