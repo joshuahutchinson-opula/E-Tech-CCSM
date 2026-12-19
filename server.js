@@ -5663,13 +5663,13 @@ app.get('/api/activity', authMiddleware, async (req, res) => {
     const csv = q.format === 'csv';
     if (!csv && /^\d+$/.test(String(q.before || ''))) { params.push(Number(q.before)); where.push(`a.id < $${params.length}`); }
     const rows = (await pool.query(
-      `SELECT a.id, a.created_at, a.action, a.detail, a.category, a.actor_kind, a.device, a.ip_masked, ${ACTIVITY_WHO} AS who
+      `SELECT a.id, a.created_at, a.action, a.detail, a.category, a.actor_kind, ${ACTIVITY_WHO} AS who
        FROM activity_log a LEFT JOIN users u ON u.id = a.user_id AND u.client_id = a.client_id
        WHERE ${where.join(' AND ')} ORDER BY a.created_at DESC, a.id DESC LIMIT ${csv ? 50000 : ACTIVITY_PAGE + 1}`, params)).rows;
-    // Where E-Tech staff were (device, IP) is theirs, not the client's: only "Operations Center" shows.
+    // FEAT-019: where an entry came from (device, masked IP) is still recorded, for E-Tech, but
+    // isn't sent to clients.
     const out = rows.slice(0, csv ? rows.length : ACTIVITY_PAGE).map(r => ({
       id: r.id, at: r.created_at, who: r.who, type: ACTIVITY_TYPES[r.category] || 'Other', what: r.detail || r.action,
-      device: r.actor_kind === 'client' || r.device === 'Operations Center' ? r.device || null : null, ip: r.actor_kind === 'client' ? r.ip_masked || null : null,
     }));
     if (csv) {
       const when = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -5679,7 +5679,7 @@ app.get('/api/activity', authMiddleware, async (req, res) => {
       const range = from ? `${from} to ${to || jamaicaDay()}` : (to ? `up to ${to}` : undefined);
       const filtered = !!(/^\d+$/.test(String(q.person || '')) || ACTIVITY_TYPES[q.type] || (typeof q.q === 'string' && q.q.trim()));
       return sendCsv(res, buildFileName({ client: await getClientNameById(req.user.client_id), what: 'Activity log', filtered, date: range, ext: 'csv' }),
-        csvFile([['When (Jamaica)', 'Who', 'Type', 'What', 'Device', 'IP (masked)']].concat(out.map(r => [when.format(new Date(r.at)), r.who, r.type, r.what, r.device || '', r.ip || '']))));
+        csvFile([['When (Jamaica)', 'Who', 'Type', 'What']].concat(out.map(r => [when.format(new Date(r.at)), r.who, r.type, r.what]))));
     }
     const people = (await pool.query(
       `SELECT id, COALESCE(NULLIF(TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')), ''), email) AS name FROM users
