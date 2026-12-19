@@ -200,6 +200,9 @@ pool.connect((err, client, release) => {
     runSchema(SERVICE_DUE_SCHEMA)
       .then(() => console.log('✅ Next service due columns ready'))
       .catch(e => console.error('❌ Could not add next service due columns:', e.message));
+    // INT-21: once, existing site names start with a capital letter.
+    capitaliseZoneNamesOnce()
+      .catch(e => console.error('❌ Could not capitalise site names (runs again at the next start):', e.message));
     // FEAT-020: what each client user hid from Needs your attention (also in migrations/031).
     runSchema(DISMISS_SCHEMA)
       .then(() => console.log('✅ Hidden attention items ready'))
@@ -2580,7 +2583,7 @@ app.get('/api/integrations/eest/zone-links', eestAuth, async (req, res) => {
 app.post('/api/integrations/eest/zones', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const clientId = Number(req.body.client_id);
-  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 200) : '';
+  const name = siteNameCase(typeof req.body.name === 'string' ? req.body.name.slice(0, 200) : '');
   const siteId = typeof req.body.eest_site_id === 'string' ? req.body.eest_site_id.trim() : '';
   if (!Number.isInteger(clientId) || clientId <= 0 || !name || !siteId) return res.status(400).json({ error: 'client_id, name and eest_site_id are required' });
   try {
@@ -2623,7 +2626,7 @@ app.put('/api/integrations/eest/zones/:id', eestAuth, async (req, res) => {
 app.post('/api/integrations/eest/zones/create', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const clientId = Number(req.body.client_id);
-  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+  const name = siteNameCase(typeof req.body.name === 'string' ? req.body.name.slice(0, 100) : '');
   if (!Number.isInteger(clientId) || clientId <= 0 || !name) return res.status(400).json({ error: 'client_id and name required' });
   try {
     const result = await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING RETURNING *', [clientId, name]);
@@ -2631,6 +2634,38 @@ app.post('/api/integrations/eest/zones/create', eestAuth, async (req, res) => {
     res.json(result.rows[0] || { client_id: clientId, name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+
+// INT-21: a site (zone) name is trimmed and starts with a capital letter; the
+// rest stays as typed ("main warehouse" -> "Main warehouse", "40 knutsford"
+// stays as it is). Done on every save, typed here or arriving from EEST.
+function siteNameCase(name) {
+  const t = String(name == null ? '' : name).trim();
+  return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
+}
+
+// One-time (INT-21): existing site names follow the rule, with the zone on
+// their assets (links are by id; a name already taken in another case is left
+// and reported). Logs how many changed.
+async function capitaliseZoneNamesOnce() {
+  await pool.query('CREATE TABLE IF NOT EXISTS one_time_steps (name TEXT PRIMARY KEY, ran_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const claim = await db.query("INSERT INTO one_time_steps (name) VALUES ('int21_site_names') ON CONFLICT (name) DO NOTHING RETURNING name");
+    if (!claim.rowCount) { await db.query('ROLLBACK'); return; }
+    const zones = (await db.query("SELECT id, client_id, name FROM zones WHERE name <> TRIM(name) OR LEFT(TRIM(name), 1) <> UPPER(LEFT(TRIM(name), 1)) ORDER BY id")).rows;
+    const changed = [], skipped = [];
+    for (const z of zones) {
+      const name = siteNameCase(z.name);
+      if (!name || (await db.query('SELECT 1 FROM zones WHERE client_id=$1 AND name=$2 AND id<>$3', [z.client_id, name, z.id])).rowCount) { skipped.push(z.name); continue; }
+      await db.query('UPDATE zones SET name=$1 WHERE id=$2', [name, z.id]);
+      for (const t of [...EEST_ZONE_TABLES, 'other_equipment', 'software']) await db.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [name, z.client_id, z.name]);
+      changed.push(`${z.name} -> ${name}`);
+    }
+    await db.query('COMMIT');
+    console.log(`[int21] Site names now start with a capital letter: ${changed.length} changed${changed.length ? ' (' + changed.join('; ') + ')' : ''}${skipped.length ? `; ${skipped.length} left as they are (name already used): ${skipped.join('; ')}` : ''}.`);
+  } catch (err) { await db.query('ROLLBACK').catch(() => {}); throw err; } finally { db.release(); }
+}
 
 // A zone's name is also the free-text zone on its assets, so a rename moves
 // them too (and any user zone grants that name it).
@@ -2855,7 +2890,7 @@ async function eestZoneFor(d, clientId) {
   let zone = '';
   const zoneId = Number(d.zone_id);
   if (Number.isInteger(zoneId) && zoneId > 0) zone = ((await pool.query('SELECT name FROM zones WHERE id=$1 AND client_id=$2', [zoneId, clientId])).rows[0] || {}).name || '';
-  if (!zone) zone = typeof d.zone === 'string' ? d.zone.trim().slice(0, 100) : '';
+  if (!zone) zone = siteNameCase(typeof d.zone === 'string' ? d.zone.slice(0, 100) : '');
   if (zone) await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING', [clientId, zone]);
   return zone;
 }
@@ -5257,10 +5292,13 @@ app.post('/api/zones', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   if (req.user.role !== 'admin' && req.user.role !== 'client_admin') return res.status(403).json({ error: 'Not authorized' });
   const clientId = req.user.role === 'admin' ? req.body.client_id : req.user.client_id;
-  const { name } = req.body;
+  const name = siteNameCase(typeof req.body.name === 'string' ? req.body.name.slice(0, 100) : '');
   if (!clientId || !name) return res.status(400).json({ error: 'client_id and name required' });
   try {
     const result = await pool.query('INSERT INTO zones (client_id,name) VALUES ($1,$2) ON CONFLICT (client_id,name) DO NOTHING RETURNING *', [clientId, name]);
+    // INT-21: a site added from its assets' zone ("main warehouse") keeps them as "Main warehouse".
+    const typed = String(req.body.name).trim();
+    if (result.rows[0] && typed !== name) for (const t of [...EEST_ZONE_TABLES, 'other_equipment', 'software']) await pool.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [name, clientId, typed]);
     // A new zone becomes a site in EEST (INT-1).
     if (result.rows[0]) queueEest('zone', result.rows[0].id);
     res.json(result.rows[0] || { client_id: clientId, name });
