@@ -3363,7 +3363,9 @@ app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
     // all of those sites are theirs.
     if (p.handover) {
       const h = p.handover;
-      p.handover = handoverAllowed(req, h, allowed) ? { builtAt: h.builtAt, updated: !!h.updated, pages: h.pages, pdfBytes: h.pdfBytes, zipBytes: h.zipBytes } : undefined;
+      // INT-19: its PDFs (Project overview and one per system) to download one by one, or all as a ZIP.
+      const files = (Array.isArray(h.files) ? h.files : []).filter(f => f && typeof f.key === 'string').map(f => ({ key: f.key, title: String(f.title || ''), pages: Number(f.pages) || 0, bytes: Number(f.bytes) || 0 }));
+      p.handover = handoverAllowed(req, h, allowed) ? { builtAt: h.builtAt, updated: !!h.updated, pages: h.pages, pdfBytes: h.pdfBytes, zipBytes: h.zipBytes, files } : undefined;
       if (!p.handover) delete p.handover;
     }
     res.json({ ...p, can_decide: req.user.role === 'client_admin' });
@@ -3457,7 +3459,8 @@ function handoverAllowed(req, h, allowed) {
   const zones = Array.isArray(h && h.camsZoneIds) ? h.camsZoneIds : [];
   return !!allowed && !!h.allSitesLinked && zones.length > 0 && zones.every(z => allowed.has(z));
 }
-// The Handover Pack's PDF or ZIP: EEST's short-lived signed link, saved under the pack's name.
+// One of the Handover Pack's PDFs (?file=<key>: the Project overview when none, or a system's; INT-19)
+// or the ZIP of them all: EEST's short-lived signed link, saved under the file's name.
 app.get('/api/client-portal/projects/:id/handover/:kind', authMiddleware, async (req, res) => {
   if (!portalClientOnly(req, res)) return;
   if (req.params.kind !== 'pdf' && req.params.kind !== 'zip') return res.status(404).json({ error: 'Not found' });
@@ -3465,11 +3468,13 @@ app.get('/api/client-portal/projects/:id/handover/:kind', authMiddleware, async 
   try {
     const c = await portalProjectFor(req, res);
     if (!c) return;
-    const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/handover/${req.params.kind}${portalDemoQuery(c)}`);
+    const fileKey = req.params.kind === 'pdf' && typeof req.query.file === 'string' && /^[a-z]{1,20}$/.test(req.query.file) ? req.query.file : '';
+    const dq = portalDemoQuery(c);
+    const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/handover/${req.params.kind}${dq}${fileKey ? (dq ? '&' : '?') + 'file=' + fileKey : ''}`);
     if (!handoverAllowed(req, d, await loadZoneAccess(req))) return res.status(403).json({ error: 'The handover pack covers sites you don\'t have access to. Ask your organisation\'s CAMS admin for it.' });
     const url = d.url && String(d.url).startsWith('/') ? eestBase() + d.url : d.url;
     // FEAT-014 (nothing is logged for a demo project).
-    if (!(await isDemoPortalProject(req, c))) await logActivity(req.user.client_id, req.user.email, 'Download', `Downloaded the handover pack (${req.params.kind === 'pdf' ? 'PDF' : 'photos & documents ZIP'})${d.filename ? ': ' + String(d.filename).slice(0, 200) : ''}`);
+    if (!(await isDemoPortalProject(req, c))) await logActivity(req.user.client_id, req.user.email, 'Download', `Downloaded the handover pack (${req.params.kind === 'pdf' ? 'PDF' : 'all, ZIP'})${d.filename ? ': ' + String(d.filename).slice(0, 200) : ''}`);
     res.json({ url, filename: d.filename });
   } catch (err) { portalEestError(res, err); }
 });
