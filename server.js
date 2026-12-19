@@ -394,11 +394,13 @@ const EMAIL_PREFS = [
   { key: 'service_reminders', label: 'Service reminders' },
   // INT-13: "Manlift required at Main Warehouse by Jan 12", when raised and 3 days before.
   { key: 'project_requests', label: 'Things E-Tech needs from you on projects' },
+  // INT-14: "Your handover pack for <project> is ready", once per finished project.
+  { key: 'handover_packs', label: 'Handover packs for finished projects' },
 ];
 const EMAIL_PREF_KEYS = EMAIL_PREFS.map(p => p.key);
 function emailPrefsOf(u) {
   const admin = u && u.role === 'client_admin';
-  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin, service_reminders: true, project_requests: true };
+  const defaults = { sr_own: true, sr_all: admin, visits: true, renewals: admin, monthly_report: admin, service_reminders: true, project_requests: true, handover_packs: true };
   const saved = (u && u.email_prefs && typeof u.email_prefs === 'object') ? u.email_prefs : {};
   const out = {};
   for (const k of EMAIL_PREF_KEYS) out[k] = typeof saved[k] === 'boolean' ? saved[k] : defaults[k];
@@ -2407,31 +2409,46 @@ function buildConstraintNotice(b) {
 <p>E-Tech Systems Support</p>
 </div>`;
 }
+// INT-14: a finished project's Handover Pack is ready to download in CAMS (sent once by Operations
+// Center, never for demo projects).
+function buildHandoverNotice(b) {
+  const appUrl = process.env.APP_URL || 'https://e-tech-cams.up.railway.app';
+  return `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2937;line-height:1.5;">
+<p>Hello,</p>
+<p>The handover pack for <b>${escapeHtml(b.project_name || 'your project')}</b> is ready. It lists the equipment we installed at each site, with as-installed photos, the warranty schedule and how to get support.</p>
+<p>Download it from the project in CAMS: the PDF, and the photos and documents (ZIP).</p>
+<p><a href="${appUrl}/" style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:6px;font-weight:600;">Open CAMS</a></p>
+<p>E-Tech Systems Support</p>
+</div>`;
+}
 app.post('/api/integrations/eest/client-notices', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const b = req.body || {};
   const clientId = parseInt(b.client_id, 10);
   if (!clientId || typeof b.title !== 'string' || !b.title.trim()) return res.status(400).json({ error: 'client_id and title are required' });
-  if (b.kind !== 'constraint-raised' && b.kind !== 'constraint-reminder') return res.status(400).json({ error: 'Unknown notice' });
+  if (b.kind !== 'constraint-raised' && b.kind !== 'constraint-reminder' && b.kind !== 'handover-ready') return res.status(400).json({ error: 'Unknown notice' });
+  const handover = b.kind === 'handover-ready';
+  const pref = handover ? 'handover_packs' : 'project_requests';
   if (b.needed_by != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(b.needed_by))) return res.status(400).json({ error: 'needed_by must be a date' });
   try {
     const c = (await pool.query('SELECT id, name, email FROM clients WHERE id=$1', [clientId])).rows[0];
     if (!c) return res.status(404).json({ error: 'Client not found' });
     const contact = normaliseEmails([c.email]);
     const base = contact.length ? contact : (await pool.query("SELECT LOWER(email) AS email FROM users WHERE client_id=$1 AND role='client_admin' AND status='active'", [clientId])).rows.map(u => u.email);
-    const to = await filterByEmailPref(base, 'project_requests');
+    const to = await filterByEmailPref(base, pref);
     if (!to.length) return res.json({ sentTo: [] });
     const token = await getValidGraphToken().catch(() => null);
     if (!token) return res.status(503).json({ error: 'Shared mailbox not connected' });
-    const subject = (b.kind === 'constraint-reminder' ? 'Reminder: ' : 'E-Tech needs something from you: ') + String(b.title).trim().slice(0, 150);
-    const html = buildConstraintNotice({ ...b, title: String(b.title).trim().slice(0, 200), details: typeof b.details === 'string' ? b.details.slice(0, 4000) : '' });
+    const subject = handover ? `Your handover pack for ${String(b.project_name || b.title).trim().slice(0, 150)} is ready`
+      : (b.kind === 'constraint-reminder' ? 'Reminder: ' : 'E-Tech needs something from you: ') + String(b.title).trim().slice(0, 150);
+    const html = handover ? buildHandoverNotice(b) : buildConstraintNotice({ ...b, title: String(b.title).trim().slice(0, 200), details: typeof b.details === 'string' ? b.details.slice(0, 4000) : '' });
     const sentTo = [];
     for (const addr of to) {
-      try { await postGraphMail(addr, subject, html + await emailPrefsFooter(addr, 'project_requests'), `Bearer ${token}`); sentTo.push(addr); }
-      catch (err) { console.error(`Project request email to a contact of client ${clientId} failed:`, err.response?.data?.error?.message || err.message); }
+      try { await postGraphMail(addr, subject, html + await emailPrefsFooter(addr, pref), `Bearer ${token}`); sentTo.push(addr); }
+      catch (err) { console.error(`${handover ? 'Handover pack' : 'Project request'} email to a contact of client ${clientId} failed:`, err.response?.data?.error?.message || err.message); }
     }
     if (!sentTo.length) return res.status(502).json({ error: 'The email could not be sent' });
-    await logActivity(clientId, 'Operations Center', 'Emailed', `${b.kind === 'constraint-reminder' ? 'Reminder' : 'Request'} sent: ${String(b.title).trim().slice(0, 200)}`);
+    await logActivity(clientId, 'Operations Center', 'Emailed', handover ? `Handover pack ready: ${String(b.project_name || b.title).trim().slice(0, 200)}` : `${b.kind === 'constraint-reminder' ? 'Reminder' : 'Request'} sent: ${String(b.title).trim().slice(0, 200)}`);
     res.json({ sentTo });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -2751,6 +2768,13 @@ app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
       }
     }
     p.orders = (p.orders || []).map(o => ({ ...o, items: (o.items || []).map(i => ({ ...i, places: (i.places || []).map(pl => ({ site: pl.site || null, location: pl.location || null, ...(pl.camsAsset ? { camsAsset: pl.camsAsset } : {}) })) })) }));
+    // INT-14: the Handover Pack covers every site of the project, so a client user gets it only when
+    // all of those sites are theirs.
+    if (p.handover) {
+      const h = p.handover;
+      p.handover = handoverAllowed(req, h, allowed) ? { builtAt: h.builtAt, updated: !!h.updated, pages: h.pages, pdfBytes: h.pdfBytes, zipBytes: h.zipBytes } : undefined;
+      if (!p.handover) delete p.handover;
+    }
     res.json({ ...p, can_decide: req.user.role === 'client_admin' });
   } catch (err) { portalEestError(res, err); }
 });
@@ -2832,6 +2856,28 @@ app.post('/api/client-portal/projects/:id/change-orders/:coId/decision', authMid
     // Nothing is logged for a demo project.
     if (!demoProject) await logActivity(req.user.client_id, req.user.name || req.user.email, 'Updated', `Change order ${b.decision === 'approve' ? 'approved' : 'declined'}${b.title ? ': ' + String(b.title).slice(0, 200) : ''} (Operations Center project)`);
     res.json({ success: true });
+  } catch (err) { portalEestError(res, err); }
+});
+
+// INT-14: may this user download the project's Handover Pack? Client admins yes; a client user only
+// when every site in it is one of theirs.
+function handoverAllowed(req, h, allowed) {
+  if (req.user.role === 'client_admin') return true;
+  const zones = Array.isArray(h && h.camsZoneIds) ? h.camsZoneIds : [];
+  return !!allowed && !!h.allSitesLinked && zones.length > 0 && zones.every(z => allowed.has(z));
+}
+// The Handover Pack's PDF or ZIP: EEST's short-lived signed link, saved under the pack's name.
+app.get('/api/client-portal/projects/:id/handover/:kind', authMiddleware, async (req, res) => {
+  if (!portalClientOnly(req, res)) return;
+  if (req.params.kind !== 'pdf' && req.params.kind !== 'zip') return res.status(404).json({ error: 'Not found' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const c = await portalProjectFor(req, res);
+    if (!c) return;
+    const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/handover/${req.params.kind}${portalDemoQuery(c)}`);
+    if (!handoverAllowed(req, d, await loadZoneAccess(req))) return res.status(403).json({ error: 'The handover pack covers sites you don\'t have access to. Ask your organisation\'s CAMS admin for it.' });
+    const url = d.url && String(d.url).startsWith('/') ? eestBase() + d.url : d.url;
+    res.json({ url, filename: d.filename });
   } catch (err) { portalEestError(res, err); }
 });
 
