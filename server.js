@@ -3299,6 +3299,15 @@ async function portalProjects(req, fresh) {
     projects = projects.filter(p => p.camsZoneId == null || allowed.has(p.camsZoneId));
     zones = req.user.zones || [];
   }
+  // INT-23: each card's sites and devices delivered/arriving; a client user's only from their sites.
+  const allowedZones = req.user.role === 'client_user' ? await loadZoneAccess(req) : null;
+  projects = projects.map(p => {
+    const { deliveryBySite, handover, ...base } = p;
+    const rest = handover ? { ...base, handoverReady: handoverAllowed(req, handover, allowedZones) } : base;
+    if (!allowedZones || !Array.isArray(deliveryBySite)) return rest;
+    const mine = deliveryBySite.filter(s => s.camsZoneId != null && allowedZones.has(s.camsZoneId));
+    return { ...rest, sites: mine.map(s => s.name), delivery: sumDelivery(mine) };
+  });
   const ids = new Set(projects.map(p => p.id));
   const answers = await attentionAnswers(req.user.client_id);
   return {
@@ -3311,6 +3320,26 @@ async function portalProjects(req, fresh) {
     needs: (data.needs || []).filter(n => ids.has(n.projectId) && (req.user.role !== 'client_user' || n.camsZoneId == null || zoneAllowed(req, n.camsZoneId))),
   };
 }
+// INT-23: devices delivered and arriving, added up over some sites (or devices).
+const CLIENT_STEPS = ['ordered', 'shipped', 'arrived_jamaica', 'received', 'on_site'];
+function sumDelivery(parts) {
+  const out = { total: 0, delivered: 0, byStage: Object.fromEntries(CLIENT_STEPS.map(s => [s, 0])), arriving: [], onOrder: 0 };
+  const dates = new Map();
+  for (const p of parts) {
+    out.total += p.total || 0; out.delivered += p.delivered || 0; out.onOrder += p.onOrder || 0;
+    for (const s of CLIENT_STEPS) out.byStage[s] += (p.byStage && p.byStage[s]) || 0;
+    for (const a of p.arriving || []) dates.set(a.date, (dates.get(a.date) || 0) + a.count);
+  }
+  out.arriving = [...dates.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, count]) => ({ date, count }));
+  return out;
+}
+function deliveryFromAssets(assets) {
+  return sumDelivery(assets.map(a => {
+    const delivered = a.status === 'delivered' || a.status === 'installed' || a.status === 'in_cams';
+    return { total: 1, delivered: delivered ? 1 : 0, byStage: a.orderStep ? { [a.orderStep]: 1 } : {}, arriving: a.arrives ? [{ date: a.arrives, count: 1 }] : [], onOrder: !delivered && !a.arrives && a.orderStep ? 1 : 0 };
+  }));
+}
+
 // A client user's sites (user_zone_access), kept on the request once read.
 async function loadZoneAccess(req) {
   if (req.user.role !== 'client_user') return null;
@@ -3398,6 +3427,12 @@ app.get('/api/client-portal/projects/:id', authMiddleware, async (req, res) => {
       p.constraints = (p.constraints || []).filter(k => k.camsZoneId == null || ok(k.camsZoneId));
       const keptNeeds = new Set(p.constraints.map(k => k.id));
       p.next = (p.next || []).filter(n => !n.constraintId || keptNeeds.has(n.constraintId));
+      // INT-23: delivery figures and arrivals from their sites' devices only.
+      p.delivery = deliveryFromAssets(p.assets);
+      p.siteNames = p.sites.map(x => x.name);
+      p.comingUp = (p.comingUp || []).filter(n => n.kind !== 'devices' && (!n.constraintId || keptNeeds.has(n.constraintId)))
+        .concat(p.delivery.arriving.map(a => ({ date: a.date, kind: 'devices', title: 'Devices arrive', detail: a.count + ' device' + (a.count === 1 ? '' : 's') })))
+        .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 6);
       p.orders = (p.orders || []).map(o => ({ ...o, items: (o.items || []).map(i => ({ ...i, places: (i.places || []).filter(pl => ok(pl.camsZoneId)) })).filter(i => i.places.length) })).filter(o => o.items.length);
       if (p.progress) {
         const names = new Set(p.sites.map(x => x.name));

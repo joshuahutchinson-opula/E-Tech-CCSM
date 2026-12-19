@@ -542,6 +542,115 @@ input[type="date"] { color-scheme:dark; }
 .cp-asset-filters input { flex:1;min-width:140px; }
 .cp-pill.muted { background:var(--hover-bg,rgba(127,127,127,0.15));color:var(--text-secondary); }
 .cp-pill.info { background:rgba(56,189,248,0.15);color:#0ea5e9; }
+/* INT-23: client Projects tab and project page (the "Projects, refined" mockup), in every theme. */
+.pv { --pv-muted:var(--text-secondary); --pv-track:rgba(255,255,255,0.1); --pv-fill:#4f8cf7; --pv-line:var(--card-border);
+  --pv-amber-bg:rgba(255,179,71,0.12); --pv-amber-bd:rgba(255,179,71,0.35); --pv-amber:#ffc77a; --pv-amber-chip:rgba(255,179,71,0.18);
+  --pv-blue-bg:rgba(79,140,247,0.18); --pv-blue:#a9c6ff; --pv-green-bg:rgba(52,211,153,0.15); --pv-green:#6ee7b7; --pv-red-bg:rgba(255,94,122,0.15); --pv-red:#ff9aac;
+  --pv-chip-bg:rgba(255,255,255,0.08); --pv-chip:var(--text-primary); --pv-soft:rgba(255,255,255,0.04); --pv-seg:rgba(255,255,255,0.06); --pv-seg-on:rgba(255,255,255,0.12);
+  --pv-primary:#2563eb; --pv-primary-text:#ffffff;
+  max-width:1080px;margin:0 auto;display:flex;flex-direction:column;gap:20px;color:var(--text-primary); }
+:root.light-theme .pv { --pv-muted:#5b6475; --pv-track:#e8ecf3; --pv-line:rgba(15,23,42,0.08);
+  --pv-amber-bg:#fffaf1; --pv-amber-bd:#f6d9a8; --pv-amber:#8a4b00; --pv-amber-chip:#fff3df;
+  --pv-blue-bg:#eaf1fe; --pv-blue:#1d4fb8; --pv-green-bg:#e7f6ee; --pv-green:#166534; --pv-red-bg:#fdecef; --pv-red:#b4142f;
+  --pv-chip-bg:#f1f3f7; --pv-chip:#3b4252; --pv-soft:#f3f6fb; --pv-seg:#e6eaf1; --pv-seg-on:#ffffff; --pv-primary:#1d5fd1; }
+:root.jet-black-theme .pv { --pv-fill:#00d4ff; --pv-blue:#7fe6ff; --pv-blue-bg:rgba(0,212,255,0.14); --pv-primary:#0369a1; }
+.pv .pv-muted { color:var(--pv-muted); }
+.pv-card { background:var(--card-bg);border:1px solid var(--pv-line);border-radius:16px;box-sizing:border-box; }
+:root.light-theme .pv-card { background:#ffffff; }
+.pv-head { display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap; }
+.pv-kicker { font-size:13px;margin-bottom:4px; }
+.pv-h1 { margin:0;font-size:28px;font-weight:700;letter-spacing:-0.01em;color:var(--text-primary); }
+.pv-h2 { margin:0;font-size:16px;font-weight:700;color:var(--text-primary); }
+.pv-h2-sub { font-weight:500;font-size:14px; }
+.pv-section { margin:8px 0 0;font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:var(--pv-muted); }
+.pv-seg { display:flex;gap:2px;padding:3px;background:var(--pv-seg);border-radius:12px; }
+.pv-seg button { height:34px;padding:0 14px;border-radius:9px;border:0;background:transparent;color:var(--pv-muted);font:inherit;font-size:13px;font-weight:600;cursor:pointer; }
+.pv-seg button[aria-selected="true"] { background:var(--pv-seg-on);color:var(--text-primary);box-shadow:0 1px 2px rgba(15,23,42,0.08); }
+.pv-seg button:disabled { cursor:default;opacity:0.7; }
+.pv-sums { display:grid;gap:16px; }
+.pv-sum { padding:18px 20px; }
+.pv-sum.amber { background:var(--pv-amber-bg);border-color:var(--pv-amber-bd);color:var(--pv-amber);cursor:pointer; }
+.pv-sum-label { font-size:13px;font-weight:600; }
+.pv-sum-val { font-size:26px;font-weight:700;margin-top:6px; }
+.pv-sum-sub { font-size:13px;margin-top:2px; }
+.pv-list { display:flex;flex-direction:column;gap:16px; }
+.pv-list-done { gap:10px; }
+.pv-proj { display:block;padding:24px;cursor:pointer;transition:border-color 0.15s; }
+.pv-proj:hover,.pv-proj:focus-visible,.pv-sum.amber:focus-visible { border-color:var(--pv-fill);outline:none; }
+.pv-proj-top { display:flex;justify-content:space-between;gap:16px;align-items:flex-start; }
+.pv-proj-name { margin:0;font-size:19px;font-weight:700;color:var(--text-primary); }
+.pv-proj-meta { font-size:13px;margin-top:4px; }
+.pv-chips { display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end; }
+.pv-chip { display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;background:var(--pv-chip-bg);color:var(--pv-chip); }
+.pv-chip.amber { background:var(--pv-amber-chip);color:var(--pv-amber); } .pv-chip.blue { background:var(--pv-blue-bg);color:var(--pv-blue); }
+.pv-chip.green { background:var(--pv-green-bg);color:var(--pv-green); } .pv-chip.red { background:var(--pv-red-bg);color:var(--pv-red); }
+.pv-steps { display:flex;gap:6px;margin:22px 0 10px; }
+.pv-step { flex:1;height:4px;border-radius:999px;background:var(--pv-track); }
+.pv-step.done { background:var(--pv-fill); } .pv-step.now { background:linear-gradient(90deg,var(--pv-fill) 50%,var(--pv-track) 50%); }
+.pv-step-names { display:flex;justify-content:space-between;font-size:12px;color:var(--pv-muted); }
+.pv-step-names .on { color:var(--pv-blue);font-weight:600; }
+.pv-figs { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin-top:22px;padding-top:20px;border-top:1px solid var(--pv-line); }
+.pv-fig-label { font-size:12px;font-weight:600;color:var(--pv-muted); }
+.pv-fig-row { display:flex;align-items:baseline;gap:8px;margin:6px 0 8px; }
+.pv-fig { font-size:20px;font-weight:700;margin:6px 0 4px;color:var(--text-primary); } .pv-fig-row .pv-fig { margin:0; }
+.pv-fig-sub { font-size:13px; }
+.pv-bar { height:6px;border-radius:999px;background:var(--pv-track);overflow:hidden; }
+.pv-bar span { display:block;height:100%;border-radius:999px;background:var(--pv-fill); }
+.pv-done { padding:16px 20px;display:flex;align-items:center;gap:16px; }
+.pv-done-ic { width:36px;height:36px;border-radius:10px;background:var(--pv-green-bg);color:var(--pv-green);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:18px; }
+.pv-done-name { font-size:15px;font-weight:600;color:var(--text-primary);cursor:pointer; } .pv-done-name:hover { text-decoration:underline; }
+.pv-btn { height:40px;padding:0 16px;border-radius:10px;border:1px solid var(--pv-line);background:transparent;color:var(--text-primary);font:inherit;font-size:14px;font-weight:600;display:inline-flex;align-items:center;gap:8px;cursor:pointer;white-space:nowrap; }
+:root.light-theme .pv-btn { border-color:rgba(15,23,42,0.14);background:#ffffff; }
+.pv-btn:hover { border-color:var(--pv-fill); }
+:root .pv-btn.primary, :root.light-theme .pv-btn.primary { background:var(--pv-primary);border-color:var(--pv-primary);color:var(--pv-primary-text); }
+.pv-empty { padding:24px;color:var(--pv-muted); }
+.pv-crumb { font-size:13px; } .pv-crumb a { color:var(--link);cursor:pointer;text-decoration:none; } .pv-crumb a:hover { text-decoration:underline; }
+.pv-phead { padding:26px 28px; }
+.pv-tl { list-style:none;margin:26px 0 0;padding:0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px; }
+.pv-tl-bar { height:4px;border-radius:999px;background:var(--pv-track);overflow:hidden; } .pv-tl-bar span { display:block;height:100%;background:var(--pv-fill); }
+.pv-tl-name { font-size:13px;font-weight:600;margin-top:10px; } .pv-tl .upcoming .pv-tl-name { color:var(--pv-muted); }
+.pv-tl .current .pv-tl-name { font-weight:700;color:var(--pv-blue); } .pv-tl-sub { font-size:12px; }
+.pv-needs { padding:20px 24px;background:var(--pv-amber-bg);border-color:var(--pv-amber-bd); }
+.pv-needs-head { display:flex;align-items:center;justify-content:space-between;gap:12px; } .pv-needs .pv-h2 { color:var(--pv-amber); }
+.pv-need { display:flex;gap:16px;align-items:center;margin-top:14px;padding:16px;background:var(--card-bg);border:1px solid var(--pv-amber-bd);border-radius:12px;flex-wrap:wrap; }
+:root.light-theme .pv-need { background:#ffffff;border-color:#f3e1bd; }
+.pv-need-t { font-size:15px;font-weight:600; } .pv-need-act { display:flex;gap:8px;align-items:center;flex-wrap:wrap; }
+.pv .cp-dismiss.pv-x { width:36px;height:36px;border-radius:8px; }
+.pv-amber-note { font-size:12px;color:var(--pv-amber);margin-top:8px; }
+.pv-grid { display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:20px;align-items:start; }
+.pv-col { display:flex;flex-direction:column;gap:20px;min-width:0; }
+.pv-sec { padding:22px 24px; }
+.pv-sites { display:flex;flex-direction:column;gap:16px;margin-top:16px; }
+.pv-site-top { display:flex;justify-content:space-between;gap:12px;font-size:14px;margin-bottom:8px; } .pv-site-top span:first-child { font-weight:600; }
+.pv-dev-head { display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap; }
+.pv-filters { display:flex;gap:6px;flex-wrap:wrap; }
+.pv-filters button { height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--pv-line);background:transparent;color:var(--text-primary);font:inherit;font-size:13px;font-weight:600;cursor:pointer; }
+:root.light-theme .pv-filters button { border-color:rgba(15,23,42,0.14);background:#ffffff;color:#3b4252; }
+.pv-filters button[aria-pressed="true"] { background:var(--text-primary);color:var(--main-bg);border-color:var(--text-primary); }
+:root.light-theme .pv-filters button[aria-pressed="true"] { background:#141a2b;color:#ffffff;border-color:#141a2b; }
+.pv-table-wrap { overflow-x:auto;margin-top:16px; }
+.pv-table { width:100%;border-collapse:collapse;font-size:14px; }
+.pv-table th { text-align:left;font-size:12px;font-weight:600;color:var(--pv-muted);padding:0 12px 10px;border-bottom:1px solid var(--pv-line); }
+.pv-table td { padding:12px;border-bottom:1px solid var(--pv-line);color:var(--text-primary); } .pv-table tr:last-child td { border-bottom:0; }
+.pv-table td.pv-muted { color:var(--pv-muted); }
+.pv-dev-n { font-weight:600; } .pv-dev-n a { color:var(--link);cursor:pointer; }
+.pv-link { margin-top:14px;padding:0;border:0;background:none;font:inherit;font-size:14px;font-weight:600;color:var(--link);cursor:pointer; }
+.pv-counts { display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;margin-top:16px;text-align:center; }
+.pv-count { font-size:20px;font-weight:700; } .pv-count.green { color:var(--pv-green); } .pv-count-l { font-size:11px; }
+.pv-arrive { display:flex;gap:10px;align-items:center;margin-top:18px;padding:12px 14px;border-radius:12px;background:var(--pv-soft);font-size:13px; }
+.pv-arrive .ti { font-size:18px;color:var(--pv-blue); }
+.pv-coming { display:flex;flex-direction:column;gap:14px;margin-top:14px; } .pv-coming > div { display:flex;gap:12px; }
+.pv-dot { width:10px;height:10px;border-radius:50%;flex-shrink:0;margin-top:5px;background:var(--pv-fill); } .pv-dot.amber { background:#e0a33a; }
+.pv-coming-t { font-size:14px;font-weight:600; }
+.pv-co { margin-top:14px; } .pv-co-top { display:flex;gap:12px;align-items:center; } .pv-co-t { font-size:14px;font-weight:600; }
+.pv-co-act { display:flex;gap:8px;justify-content:flex-end;margin-top:10px; }
+.pv-docs { display:flex;flex-direction:column;gap:2px;margin-top:10px; }
+.pv-docs a { display:flex;gap:10px;align-items:center;min-height:40px;text-decoration:none;color:var(--text-primary);font-size:14px;cursor:pointer; }
+.pv-docs a:hover span:not(.pv-doc-meta) { text-decoration:underline; } .pv-docs a .ti { font-size:16px;color:var(--pv-muted); } .pv-doc-meta { margin-left:auto;font-size:12px; }
+.pv-team { display:flex;flex-direction:column;gap:12px;margin-top:14px; } .pv-team > div { display:flex;gap:12px;align-items:center; }
+.pv-av { width:34px;height:34px;border-radius:50%;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;background:var(--pv-green-bg);color:var(--pv-green); }
+.pv-av.blue { background:var(--pv-blue-bg);color:var(--pv-blue); } .pv-team-n { font-size:14px;font-weight:600; }
+@media (max-width: 900px) { .pv-grid { grid-template-columns:1fr; } .pv-sums { grid-template-columns:1fr !important; } .pv-figs { grid-template-columns:1fr;gap:16px; } .pv-tl { grid-template-columns:repeat(2,minmax(0,1fr)); } .pv-proj-top { flex-direction:column; } .pv-chips { justify-content:flex-start; } }
 .cp-po-specs span { display:block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-secondary); }
 .cp-bar { height:6px;border-radius:3px;background:var(--hover-bg,rgba(127,127,127,0.15));overflow:hidden;margin:6px 0 4px; }
 .cp-bar > i { display:block;height:100%;background:var(--client-button-gradient);border-radius:3px; }
@@ -968,8 +1077,8 @@ function staffTourSteps(){return[
 function clientTourSteps(){var admin=currentUser&&currentUser.role==='client_admin';return[
   {title:'Welcome to CAMS, '+(userClient||''),text:'CAMS is where you see the health of your security systems and work with E-Tech on any issues. This quick tour shows you around.',logo:true},
   {target:['#cp-cards'],title:'Your systems at a glance',text:'See overall system health, your open service requests and how many are waiting on you, your next maintenance visit, and the warranties and MSAs expiring in the next 90 days.'},
-  {target:['#cp-attention','#cp-coming'],title:'What needs you, and what\'s coming',text:'Needs your attention lists what E-Tech needs from you, each with one button: change orders to decide, questions on a request (reply right there), maintenance visits to confirm or move, site access for an installation starting this week, warranties and MSAs expiring within 30 days (client admins can request a quote) and, without a maintenance SLA, devices overdue for maintenance (Book a visit). Coming up shows maintenance visits, equipment arriving, and warranty and MSA expiries.'},
-  {target:['#projects-nav-item'],menu:true,title:'Your projects',text:'When E-Tech is installing or upgrading a system for you, Projects shows each project\'s stages, installation progress, equipment orders, documents and your E-Tech team. Client admins approve or decline change orders there.'},
+  {target:['#cp-attention','#cp-coming'],title:'What needs you, and what\'s coming',text:'Needs your attention lists what E-Tech needs from you, each with one button: change orders to decide, questions on a request (reply right there), maintenance visits to confirm or move, site access for an installation starting this week, warranties and MSAs expiring within 30 days (client admins can request a quote) and, without a maintenance SLA, devices overdue for maintenance (Book a visit). Coming up shows maintenance visits, devices arriving, and warranty and MSA expiries.'},
+  {target:['#projects-nav-item'],menu:true,title:'Your projects',text:'When E-Tech is installing or upgrading a system for you, Projects shows each project\'s stages, installation progress, devices on order, documents and your E-Tech team. Client admins approve or decline change orders there.'},
   {target:['#clients-section-label','#client-dropdowns-container'],menu:true,title:'Your devices',text:'Browse your cameras, doors and other equipment by type. Each list is grouped by site: click a site to open or close it. Open any device to see its details, including when its next service is due, update its status, or add a comment.'},
   {target:['#add-btn'],title:'Report a problem',text:'Raise a service request whenever something needs attention. Add a clear subject, the site, and a short description, and E-Tech is notified straight away.'},
   {target:['#tab-service.active .sr-toolbar','#nav .nav-item[data-tab="service"]'],firstVisible:true,menu:true,title:'Track your requests',text:'Search and filter your requests, open one to see its full timeline or message E-Tech, and you\'ll get an email when E-Tech replies or it\'s resolved. On hold means E-Tech is waiting on something else, such as parts; Waiting on you means E-Tech has asked you a question.'},
@@ -1132,7 +1241,7 @@ async function cpDismiss(i){var d=CP.dk[i];if(!d)return;var had=Object.prototype
 function cpSwapPanel(id,html){var el=document.getElementById(id);if(!el)return;if(!html){el.remove();return;}var t=document.createElement('div');t.innerHTML=html;el.replaceWith(t.firstElementChild);}
 function cpRefreshAttention(){
   if(currentTab==='dashboard')cpSwapPanel('cp-attention',cpAttentionPanel(CP.list||{},true));
-  else if(currentTab==='projects'){if(CP.detailId&&CP.detail)cpSwapPanel('cp-needs',cpNeedsPanel(CP.detail));else cpSwapPanel('cp-attention',cpAttentionPanel(CP.list||{},false));}
+  else if(currentTab==='projects'){if(CP.detailId&&CP.detail)cpSwapPanel('cp-needs',pvNeedsPanel(CP.detail));else cpRenderProjectList();}
   cpSyncNav();var w=document.getElementById('cp-sr-waiting');if(w){var n=cpOpenSRs().filter(function(x){return x.status==='Waiting on client';}).length;w.textContent=n?n+' waiting on you':'None waiting on you';w.classList.toggle('note-warn',!!n);}}
 var CP_SIG={drawn:false};
 var CP_PO_STEPS=[['ordered','Ordered'],['shipped','Shipped'],['arrived_jamaica','Arrived in Jamaica'],['received','Received'],['on_site','On site']];
@@ -1152,20 +1261,62 @@ async function cpLoadProjects(fresh){var d=cpLoadDismissed();try{CP.list=await a
 // Projects shows in the sidebar once the client is linked to EEST and has projects there
 // (or EEST couldn't be asked), with a badge for change orders waiting on the client.
 function cpSyncNav(){var n=document.getElementById('projects-nav-item'),b=document.getElementById('projects-badge'),l=CP.list;if(!n)return;var show=isClientLogin()&&l&&l.linked&&(l.available===false||(l.projects||[]).length>0);n.style.display=show?'':'none';var k=l&&l.attention?l.attention.filter(function(a){return!cpGone('co:'+a.id,cpCOVer(a));}).length:0;if(b){b.textContent=k;b.style.display=k?'':'none';}}
-function cpProjectCard(p){var pct=p.devices?Math.round(p.installed/p.devices*100):0,h='<button type="button" class="cp-card" onclick="openClientProject(\''+esc(p.id)+'\')"><div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;"><div class="cp-card-name">'+esc(p.name)+'</div>'+cpStagePill(p.stageLabel||p.stage,p.completed)+'</div><div class="cp-card-site">'+esc(p.site||'')+'</div>';
+// INT-23: the Projects tab (matches the "Projects (refined)" mockup): Active · N / Completed · N,
+// summary cards (Needs you, Next on site, Devices arriving next; a card with nothing to show is left
+// out), one card per active project and compact Completed rows with the Handover pack.
+var PV_STAGES=[['planning','Planning'],['procurement','Procurement'],['installation','Installation'],['commissioning','Commissioning'],['handover','Handover']];
+function pvStageIndex(s){if(s==='complete')return 5;for(var i=0;i<PV_STAGES.length;i++)if(PV_STAGES[i][0]===s)return i;return 0;}
+function pvChip(text,kind){return'<span class="pv-chip'+(kind?' '+kind:'')+'">'+esc(text)+'</span>';}
+function pvStageChip(p){return p.completed||p.stage==='complete'?pvChip('Completed','green'):pvChip(p.stageLabel||p.stage,p.stage==='installation'||p.stage==='commissioning'?'blue':'');}
+// What each project needs from the client (change orders and open requests), hidden ones left out.
+function pvNeeds(l,projectId){var out=[];((l&&l.attention)||[]).forEach(function(a){if((!projectId||a.projectId===projectId)&&!cpGone('co:'+a.id,cpCOVer(a)))out.push({date:null,text:'Change order: '+a.title,projectId:a.projectId,sent:a.sentAt});});
+  ((l&&l.needs)||[]).forEach(function(k){if((!projectId||k.projectId===projectId)&&k.status==='open'&&!cpGone('need:'+k.id,k.neededBy))out.push({date:k.neededBy||null,text:k.title+(k.site?' for '+k.site:'')+(k.neededBy?' by '+cpShort(k.neededBy):''),projectId:k.projectId});});
+  return out.sort(function(a,b){return(a.date||'9999').localeCompare(b.date||'9999');});}
+function pvSites(p){var s=(p.sites&&p.sites.length)?p.sites:(p.site?[p.site]:[]);return s.join(', ');}
+function pvDelivered(d){if(!d||!d.total)return null;var left=d.total-d.delivered,a=(d.arriving||[])[0],later=0,parts=[];
+  (d.arriving||[]).forEach(function(x,i){if(i)later+=x.count;});
+  var onOrder=(d.onOrder||0)+later,notOrdered=Math.max(0,left-(a?a.count:0)-onOrder);
+  if(!left)parts.push('All delivered');
+  else{if(a)parts.push((a.count===left?'The last '+a.count+' arrive':a.count+' arrive')+' '+cpShort(a.date));if(onOrder)parts.push(onOrder+' still on order');if(notOrdered)parts.push(notOrdered+' not ordered yet');}
+  return{value:d.delivered+' of '+d.total,sub:parts.join(' · ')};}
+function pvStepBar(p){var ci=pvStageIndex(p.stage),done=p.completed||p.stage==='complete',cur=PV_STAGES[Math.min(ci,4)][1];
+  return'<div class="pv-steps" role="img" aria-label="'+(done?'All stages done':'Stage '+(ci+1)+' of 5: '+esc(cur))+'">'+PV_STAGES.map(function(s,i){return'<span class="pv-step'+(done||i<ci?' done':i===ci?' now':'')+'"></span>';}).join('')+'</div><div class="pv-step-names">'+PV_STAGES.map(function(s,i){return'<span'+(!done&&i===ci?' class="on"':'')+'>'+s[1]+'</span>';}).join('')+'</div>';}
+function cpProjectCard(p){var pid=esc(p.id),pct=p.devices?Math.round(p.installed/p.devices*100):0,needs=pvNeeds(CP.list,p.id).length,dl=pvDelivered(p.delivery),nx=p.nextOnSite,before=pvStageIndex(p.stage)<2;
+  var meta=[pvSites(p),p.startedAt?'Started '+cpShort(p.startedAt):'',p.dueDate?'Handover planned '+cpShort(p.dueDate):''].filter(Boolean).map(esc).join(' · ');
+  var h='<div class="pv-card pv-proj" role="link" tabindex="0" onclick="openClientProject(\''+pid+'\')" onkeydown="if(event.key===\'Enter\')openClientProject(\''+pid+'\')"><div class="pv-proj-top"><div style="min-width:0;"><h3 class="pv-proj-name">'+esc(p.name)+'</h3>'+(meta?'<div class="pv-muted pv-proj-meta">'+meta+'</div>':'')+'</div><div class="pv-chips">'+(needs?pvChip(needs+' needs you','amber'):'')+pvStageChip(p)+(p.isDemo?pvChip('Demo',''):'')+'</div></div>'+pvStepBar(p);
+  h+='<div class="pv-figs"><div><div class="pv-fig-label">Installed</div>'+(p.devices?'<div class="pv-fig-row"><span class="pv-fig">'+p.installed+' of '+p.devices+'</span><span class="pv-muted pv-fig-sub">'+(p.installed===0&&before?'Starts after delivery':pct+'%')+'</span></div><div class="pv-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Devices installed"><span style="width:'+pct+'%"></span></div>':'<div class="pv-fig">—</div><div class="pv-muted pv-fig-sub">No devices listed yet</div>')+'</div>';
+  h+='<div><div class="pv-fig-label">Devices delivered</div>'+(dl?'<div class="pv-fig">'+esc(dl.value)+'</div><div class="pv-muted pv-fig-sub">'+esc(dl.sub)+'</div>':'<div class="pv-fig">—</div><div class="pv-muted pv-fig-sub">Nothing ordered yet</div>')+'</div>';
+  h+='<div><div class="pv-fig-label">Next on site</div>'+(nx?'<div class="pv-fig">'+esc(cpShort(nx.date))+'</div><div class="pv-muted pv-fig-sub">'+esc(nx.what)+'</div>':'<div class="pv-fig">To be scheduled</div>'+(before?'<div class="pv-muted pv-fig-sub">After delivery</div>':''))+'</div></div></div>';
+  return h;}
+function pvDoneRow(p){var pid=esc(p.id),meta=[pvSites(p),p.completedAt?'Completed '+cpShort(p.completedAt):'',p.devices?plural(p.devices,'device','devices'):''].filter(Boolean).join(' · ');
+  return'<div class="pv-card pv-done"><span class="pv-done-ic" aria-hidden="true"><i class="ti ti-check"></i></span><div style="flex:1;min-width:0;"><a class="pv-done-name" role="link" tabindex="0" onclick="openClientProject(\''+pid+'\')" onkeydown="if(event.key===\'Enter\')openClientProject(\''+pid+'\')">'+esc(p.name)+'</a><div class="pv-muted" style="font-size:13px;">'+esc(meta)+'</div></div>'+(p.handoverReady?'<button type="button" class="pv-btn" onclick="cpOpenHandover(\''+pid+'\',\'zip\')"><i class="ti ti-download"></i> Handover pack</button>':'')+'</div>';}
+function cpRenderProjectList(){var el=document.getElementById('projects-body'),l=CP.list||{};if(!l.linked){el.innerHTML='<div class="panel"><div class="cp-unavail">No projects to show.</div></div>';return;}if(!l.available){el.innerHTML='<div class="panel">'+cpUnavailable()+'</div>';return;}
+  var act=l.projects.filter(function(p){return!p.completed;}),done=l.projects.filter(function(p){return p.completed;}),tab=CP.showCompleted&&done.length?'done':'active';
+  var who=[userClient||'',l.client&&l.client.name&&l.client.name!==userClient?l.client.name:''].filter(Boolean).join(' · ');
+  var h='<div class="pv"><div class="pv-head"><div>'+(who?'<div class="pv-muted pv-kicker">'+esc(who)+'</div>':'')+'<h2 class="pv-h1">Projects</h2></div><div class="pv-seg" role="tablist" aria-label="Show"><button type="button" role="tab" aria-selected="'+(tab==='active')+'" onclick="CP.showCompleted=false;cpRenderProjectList()">Active · '+act.length+'</button><button type="button" role="tab" aria-selected="'+(tab==='done')+'"'+(done.length?'':' disabled')+' onclick="CP.showCompleted=true;cpRenderProjectList()">Completed · '+done.length+'</button></div></div>';
+  if(tab==='active'){
+    var cards=[],nd=pvNeeds(l,null);
+    if(nd.length){var top=nd[0];cards.push('<div class="pv-card pv-sum amber" role="link" tabindex="0" onclick="openClientProject(\''+esc(top.projectId)+'\')" onkeydown="if(event.key===\'Enter\')this.click()"><div class="pv-sum-label">Needs you</div><div class="pv-sum-val">'+nd.length+'</div><div class="pv-sum-sub">'+esc(top.text)+'</div></div>');}
+    var ns=act.filter(function(p){return p.nextOnSite;}).sort(function(a,b){return a.nextOnSite.date.localeCompare(b.nextOnSite.date);})[0];
+    if(ns)cards.push('<div class="pv-card pv-sum"><div class="pv-sum-label pv-muted">Next on site</div><div class="pv-sum-val">'+esc(cpShort(ns.nextOnSite.date))+'</div><div class="pv-sum-sub pv-muted">'+esc(ns.name+' · '+ns.nextOnSite.what)+'</div></div>');
+    var first=null;act.forEach(function(p){var a=p.delivery&&p.delivery.arriving&&p.delivery.arriving[0];if(a&&(!first||a.date<first))first=a.date;});
+    if(first){var n=0,projs=[];act.forEach(function(p){(p.delivery&&p.delivery.arriving||[]).forEach(function(a){if(a.date===first){n+=a.count;if(projs.indexOf(p.name)===-1)projs.push(p.name);}});});
+      cards.push('<div class="pv-card pv-sum"><div class="pv-sum-label pv-muted">Devices arriving next</div><div class="pv-sum-val">'+esc(cpShort(first))+'</div><div class="pv-sum-sub pv-muted">'+esc(plural(n,'device','devices')+' for '+(projs.length===1?projs[0]:projs.length+' projects'))+'</div></div>');}
+    if(cards.length)h+='<section class="pv-sums" aria-label="Summary" style="grid-template-columns:repeat('+cards.length+',minmax(0,1fr));">'+cards.join('')+'</section>';
+    h+=act.length?'<section class="pv-list" aria-label="Active projects">'+act.map(cpProjectCard).join('')+'</section>':'<div class="pv-card pv-empty">No active projects.</div>';
+    if(done.length)h+='<section class="pv-list pv-list-done" aria-label="Completed"><h3 class="pv-section">Completed</h3>'+done.map(pvDoneRow).join('')+'</section>';
+  }else h+='<section class="pv-list pv-list-done" aria-label="Completed">'+done.map(pvDoneRow).join('')+'</section>';
+  el.innerHTML=h+'</div>';}
+// The dashboard's compact project card (unchanged by INT-23).
+function cpDashProjectCard(p){var pct=p.devices?Math.round(p.installed/p.devices*100):0,h='<button type="button" class="cp-card" onclick="openClientProject(\''+esc(p.id)+'\')"><div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;"><div class="cp-card-name">'+esc(p.name)+'</div>'+cpStagePill(p.stageLabel||p.stage,p.completed)+'</div><div class="cp-card-site">'+esc(p.site||'')+'</div>';
   if(p.devices)h+='<div class="cp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Devices installed"><i style="width:'+pct+'%"></i></div><div class="cp-meta">'+p.installed+' of '+p.devices+' devices installed</div>';
   if(p.completed&&p.completedAt)h+='<div class="cp-meta">Completed '+cpDay(p.completedAt)+'</div>';else if(p.dueDate)h+='<div class="cp-meta">Target '+cpDay(p.dueDate)+'</div>';
-  if(p.equipment&&!p.completed)h+='<div class="cp-meta"><i class="ti ti-truck-delivery"></i> Equipment ordered'+(p.equipment.expectedArrival?', arriving '+cpDay(p.equipment.expectedArrival):'')+(p.equipment.late?' <span class="cp-pill bad">Late</span>':'')+'</div>';
+  if(p.equipment&&!p.completed)h+='<div class="cp-meta"><i class="ti ti-truck-delivery"></i> Devices ordered'+(p.equipment.expectedArrival?', arriving '+cpDay(p.equipment.expectedArrival):'')+(p.equipment.late?' <span class="cp-pill bad">Late</span>':'')+'</div>';
   if(p.waiting)h+='<div class="cp-meta" style="color:var(--warning);"><i class="ti ti-alert-circle"></i> '+plural(p.waiting,'change order','change orders')+' waiting on you</div>';
   return h+'</button>';}
 function openClientProject(id){CP.detailId=id;CP.keepDetail=true;currentClientFilter=null;switchTab('projects');}
 function cpBackToList(){CP.detailId=null;renderProjects();}
 async function renderProjects(){var el=document.getElementById('projects-body');if(!el)return;if(CP.detailId)return renderClientProject();if(!CP.list)el.innerHTML='<div class="cp-unavail">Loading projects…</div>';else cpRenderProjectList();await cpLoadProjects();if(currentTab==='projects'&&!CP.detailId)cpRenderProjectList();}
-function cpRenderProjectList(){var el=document.getElementById('projects-body'),l=CP.list||{};if(!l.linked){el.innerHTML='<div class="panel"><div class="cp-unavail">No projects to show.</div></div>';return;}if(!l.available){el.innerHTML='<div class="panel">'+cpUnavailable()+'</div>';return;}
-  var act=l.projects.filter(function(p){return!p.completed;}),done=l.projects.filter(function(p){return p.completed;}),h=cpAttentionPanel(l,false);
-  h+='<div class="panel"><div class="panel-header"><span class="panel-title">Your projects</span></div>'+(act.length?'<div class="cp-cards">'+act.map(cpProjectCard).join('')+'</div>':'<div class="cp-unavail">No active projects.</div>')+'</div>';
-  if(done.length)h+='<div class="panel"><button type="button" class="link-btn" style="font-size:12px;" aria-expanded="'+CP.showCompleted+'" onclick="CP.showCompleted=!CP.showCompleted;cpRenderProjectList()"><i class="ti ti-chevron-'+(CP.showCompleted?'down':'right')+'"></i> Completed ('+done.length+')</button>'+(CP.showCompleted?'<div class="cp-cards" style="margin-top:12px;">'+done.map(cpProjectCard).join('')+'</div>':'')+'</div>';
-  el.innerHTML=h;}
 // Change orders waiting on the client (and, on the dashboard, requests E-Tech is waiting on the client to answer).
 function cpAttentionPanel(l,withSRs){var admin=currentUser&&currentUser.role==='client_admin',rows=[];
   if(l&&l.linked&&l.available===false)rows.push('<div class="cp-row"><div class="cp-row-main cp-meta"><i class="ti ti-cloud-off"></i> Project updates are unavailable right now.</div></div>');
@@ -1220,7 +1371,7 @@ function cpProcStep(step){CP.procStep=step||'';CP.procItem=null;cpRenderProcurem
 function cpProcArriving(o){return o.expectedArrival&&o.stage!=='received'&&o.stage!=='on_site'?'Arriving '+cpDay(o.expectedArrival):'';}
 function cpRenderProcurement(){var el=document.getElementById('cp-proc-body'),pr=CP.procSrc||CP.proc||{},orders=pr.orders||[];if(!el)return;if(CP.procItem)return cpRenderProcItem();
   var steps=(pr.summary&&pr.summary.stages)||[],cur=steps.filter(function(x){return x.stage===CP.procStep;})[0];
-  var h='<div class="modal-title">'+(cur?esc(cur.label):'Ordered equipment')+'</div><div class="modal-sub">Equipment ordered for your projects and where each order is.</div><div class="cp-po-filter"><button type="button" class="btn btn-sm'+(CP.procStep?'':' btn-accent')+'" onclick="cpProcStep(\'\')">All steps</button>';
+  var h='<div class="modal-title">'+(cur?esc(cur.label):'Ordered devices')+'</div><div class="modal-sub">Devices ordered for your projects and where each order is.</div><div class="cp-po-filter"><button type="button" class="btn btn-sm'+(CP.procStep?'':' btn-accent')+'" onclick="cpProcStep(\'\')">All steps</button>';
   steps.forEach(function(x){h+='<button type="button" class="btn btn-sm'+(CP.procStep===x.stage?' btn-accent':'')+'" onclick="cpProcStep(\''+esc(x.stage)+'\')">'+esc(x.label)+' ('+x.count+')</button>';});
   h+='</div>';var groups=[],byId={};
   orders.forEach(function(o,oi){if(CP.procStep&&o.stage!==CP.procStep)return;var g=byId[o.projectId];if(!g){g=byId[o.projectId]={name:o.projectName,demo:o.isDemo,rows:[]};groups.push(g);}
@@ -1228,14 +1379,14 @@ function cpRenderProcurement(){var el=document.getElementById('cp-proc-body'),pr
   if(!groups.length)h+='<div class="cp-unavail">Nothing at this step.</div>';
   groups.forEach(function(g){h+='<div class="cp-po-group"><i class="ti ti-folder" style="color:var(--accent);"></i> '+esc(g.name||'Project')+(g.demo?' <span class="cp-pill warn">Demo</span>':'')+'</div>';
     g.rows.forEach(function(r){var it=r.it,sub=it?[it.model,it.manufacturer].filter(Boolean).join(' · '):'Items to be confirmed',arr=cpProcArriving(r.o);
-      h+='<div class="cp-row clickable" tabindex="0" role="button" onclick="cpOpenProcItem('+r.oi+','+r.ii+')" onkeydown="if(event.key===\'Enter\')this.click()"><div class="cp-row-main"><div class="cp-row-title">'+esc(it?it.name:'Equipment order')+(it&&it.quantity>1?' <span style="color:var(--text-secondary);font-weight:500;">× '+it.quantity+'</span>':'')+'</div><div class="cp-meta">'+esc(sub)+(arr?(sub?' · ':'')+esc(arr):'')+'</div></div>'+cpStagePill(r.o.stageLabel||r.o.stage,r.o.stage==='received'||r.o.stage==='on_site')+'</div>';});});
+      h+='<div class="cp-row clickable" tabindex="0" role="button" onclick="cpOpenProcItem('+r.oi+','+r.ii+')" onkeydown="if(event.key===\'Enter\')this.click()"><div class="cp-row-main"><div class="cp-row-title">'+esc(it?it.name:'Device order')+(it&&it.quantity>1?' <span style="color:var(--text-secondary);font-weight:500;">× '+it.quantity+'</span>':'')+'</div><div class="cp-meta">'+esc(sub)+(arr?(sub?' · ':'')+esc(arr):'')+'</div></div>'+cpStagePill(r.o.stageLabel||r.o.stage,r.o.stage==='received'||r.o.stage==='on_site')+'</div>';});});
   el.innerHTML=h;}
 function cpOpenProcItem(oi,ii){CP.procItem={oi:oi,ii:ii};cpRenderProcurement();}
 function cpProcBack(){CP.procItem=null;cpRenderProcurement();}
 function cpOpenProcAsset(type,id){closeAddModal('cp-proc-modal');openExpiringAsset(type,id,null);}
 function cpRenderProcItem(){var el=document.getElementById('cp-proc-body'),pr=CP.procSrc||CP.proc||{},o=(pr.orders||[])[CP.procItem.oi];if(!o){CP.procItem=null;return cpRenderProcurement();}var it=(o.items||[])[CP.procItem.ii]||null;
-  var h='<button type="button" class="link-btn" style="padding:0;margin-bottom:8px;" onclick="cpProcBack()"><i class="ti ti-arrow-left"></i> All items</button><div class="modal-title">'+esc(it?it.name:'Equipment order')+(it&&it.quantity>1?' × '+it.quantity:'')+'</div><div class="modal-sub">'+esc(o.projectName||'')+(o.isDemo?' · Demo':'')+'</div>';
-  if(it&&(it.model||it.manufacturer||(it.specs||[]).length)){h+='<div class="modal-section"><div class="modal-section-title">Equipment</div><div class="cp-po-specs">'+(it.model?'<div><span>Model</span>'+esc(it.model)+'</div>':'')+(it.manufacturer?'<div><span>Manufacturer</span>'+esc(it.manufacturer)+'</div>':'')+(it.specs||[]).map(function(x){return'<div><span>'+esc(x.label)+'</span>'+esc(x.value)+'</div>';}).join('')+'</div></div>';}
+  var h='<button type="button" class="link-btn" style="padding:0;margin-bottom:8px;" onclick="cpProcBack()"><i class="ti ti-arrow-left"></i> All items</button><div class="modal-title">'+esc(it?it.name:'Device order')+(it&&it.quantity>1?' × '+it.quantity:'')+'</div><div class="modal-sub">'+esc(o.projectName||'')+(o.isDemo?' · Demo':'')+'</div>';
+  if(it&&(it.model||it.manufacturer||(it.specs||[]).length)){h+='<div class="modal-section"><div class="modal-section-title">Device</div><div class="cp-po-specs">'+(it.model?'<div><span>Model</span>'+esc(it.model)+'</div>':'')+(it.manufacturer?'<div><span>Manufacturer</span>'+esc(it.manufacturer)+'</div>':'')+(it.specs||[]).map(function(x){return'<div><span>'+esc(x.label)+'</span>'+esc(x.value)+'</div>';}).join('')+'</div></div>';}
   var places=(it&&it.places)||[];h+='<div class="modal-section"><div class="modal-section-title">Where it\'s going</div><div class="cp-meta" style="font-size:13px;">Project: '+esc(o.projectName||'')+'</div>';
   places.forEach(function(p){var where=[p.site,p.location].filter(Boolean).join(' · ');h+='<div class="cp-row"><i class="ti ti-map-pin" style="color:var(--accent);"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(where||'Site to be confirmed')+'</div></div>'+(p.camsAsset?'<button type="button" class="link-btn" onclick="cpOpenProcAsset(\''+esc(p.camsAsset.type)+'\','+Number(p.camsAsset.id)+')">View in CAMS →</button>':'')+'</div>';});
   h+='</div><div class="modal-section"><div class="modal-section-title">Timeline</div><div class="cp-po-tl">'+(o.steps||[]).map(function(x){return'<div class="'+(x.done?'done':'')+'"><i></i><span style="flex:1;">'+esc(x.label)+'</span><span>'+(x.date?esc(cpDay(x.date)):'')+'</span></div>';}).join('')+'</div>'+(cpProcArriving(o)?'<div class="cp-meta" style="margin-top:6px;"><i class="ti ti-truck-delivery"></i> Expected '+esc(cpDay(o.expectedArrival))+'</div>':'')+'</div>';
@@ -1255,52 +1406,70 @@ async function renderClientOverview(){var el=document.getElementById('client-ove
     +'<div class="stat-card"><div class="stat-label">Expiring in 90 days</div><div class="stat-val">'+((exp.warranties||0)+(exp.msas||0))+'</div><div class="stat-note">'+plural(exp.warranties||0,'warranty','warranties')+' · '+plural(exp.msas||0,'MSA','MSAs')+'</div></div></div>';
   var left='';
   if(l.linked&&l.available===false)left+='<div class="panel" id="cp-projects"><div class="panel-header"><span class="panel-title">Projects</span></div>'+cpUnavailable()+'</div>';
-  else{var act=(l.projects||[]).filter(function(p){return!p.completed;});if(act.length)left+='<div class="panel" id="cp-projects"><div class="panel-header"><span class="panel-title">Projects</span><button class="link-btn" onclick="switchTab(\'projects\')">View all →</button></div><div class="cp-cards">'+act.slice(0,3).map(cpProjectCard).join('')+'</div></div>';}
+  else{var act=(l.projects||[]).filter(function(p){return!p.completed;});if(act.length)left+='<div class="panel" id="cp-projects"><div class="panel-header"><span class="panel-title">Projects</span><button class="link-btn" onclick="switchTab(\'projects\')">View all →</button></div><div class="cp-cards">'+act.slice(0,3).map(cpDashProjectCard).join('')+'</div></div>';}
   left+='<div class="panel"><div class="panel-header"><span class="panel-title">Service requests</span><button class="link-btn" onclick="switchTab(\'service\')">All →</button></div>'+(srs.length?srs.slice(0,3).map(function(x){return'<div class="cp-row clickable" tabindex="0" role="button" onclick="switchTab(\'service\');openModal(\''+esc(x.sr_id)+'\')" onkeydown="if(event.key===\'Enter\')this.click()"><div class="cp-row-main"><div class="cp-row-title">'+esc(x.subject)+'</div><div class="cp-meta">'+esc(x.sr_id)+(x.site?' · '+esc(x.site):'')+'</div></div>'+cpSrPill(x.status)+'</div>';}).join(''):'<div class="cp-unavail">No open service requests.</div>')+'</div>';
   // Coming up: maintenance visits, equipment arriving and expiries, soonest first.
   var up=[];(l.visits||[]).forEach(function(v){if(v.dueDate)up.push({d:v.dueDate,t:'Maintenance visit',m:(v.site||'')+(v.devices?' · '+plural(v.devices,'device','devices'):''),i:'ti-tool'});});
-  (l.arrivals||[]).forEach(function(a){up.push({d:a.expectedArrival,t:'Equipment arriving'+(a.late?' (late)':''),m:a.projectName||'',i:'ti-truck-delivery'});});
+  (l.arrivals||[]).forEach(function(a){up.push({d:a.expectedArrival,t:'Devices arriving'+(a.late?' (late)':''),m:a.projectName||'',i:'ti-truck-delivery'});});
   (exp.groups||[]).forEach(function(g){var msa=g.label==='MSA expires';up.push({d:g.date,t:msa?(g.count===1?'1 MSA expires':g.count+' MSAs expire'):g.count+' '+String(g.type||'device').toLowerCase()+' '+(g.count===1?'warranty expires':'warranties expire'),m:g.site||'',i:msa?'ti-license':'ti-shield-check'});});
   up.sort(function(a,b){return String(a.d).localeCompare(String(b.d));});
   var right=cpProcurementPanel(r[3])+'<div class="panel" id="cp-coming"><div class="panel-header"><span class="panel-title">Coming up</span></div>'+(up.length?up.slice(0,7).map(function(u){return'<div class="cp-row"><i class="ti '+u.i+'" style="color:var(--accent);font-size:16px;"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(u.t)+'</div><div class="cp-meta">'+esc(cpDay(u.d))+(u.m?' · '+esc(u.m):'')+'</div></div></div>';}).join(''):'<div class="cp-unavail">Nothing coming up.</div>')+'</div>';
   h+='<div class="cp-grid2"><div>'+left+'</div><div>'+right+'</div></div>';
   el.innerHTML=h;}
+// INT-23: a project's page (matches the "Project page (refined)" mockup): header with the stage
+// timeline, Needs from you, Progress by site and Your devices on the left; Devices, Coming up,
+// Change orders, Documents and Your E-Tech team on the right. Empty sections are left out. No money,
+// suppliers, PO or tracking numbers.
 async function renderClientProject(){var el=document.getElementById('projects-body'),id=CP.detailId,p;el.innerHTML='<div class="cp-unavail">Loading…</div>';
-  try{p=await apiCall('/client-portal/projects/'+encodeURIComponent(id));}catch(err){if(CP.detailId!==id)return;el.innerHTML='<div class="cp-crumb"><a onclick="cpBackToList()">Projects</a></div><div class="panel">'+(/unavailable/i.test(err.message)?cpUnavailable():'<div class="cp-unavail">'+esc(err.message)+'</div>')+'</div>';return;}
-  if(CP.detailId!==id||currentTab!=='projects')return;CP.detail=p;var pid=esc(p.id),done=p.stage==='complete',prog=p.progress||{percent:0,areas:[]};
-  var h='<div class="cp-crumb"><a role="link" tabindex="0" onclick="cpBackToList()" onkeydown="if(event.key===\'Enter\')cpBackToList()">Projects</a>'+(p.site?' › '+esc(p.site):'')+'</div>';
-  h+='<div class="cp-head"><h2>'+esc(p.name)+' '+cpStagePill(p.stageLabel||p.stage,done)+'</h2><div class="cp-sub">'+(p.startedAt?'Started '+cpDay(p.startedAt):'')+(done&&p.completedAt?' · completed '+cpDay(p.completedAt):p.dueDate?' · target handover '+cpDay(p.dueDate):'')+'</div></div>';
-  var left='',right='';
-  // INT-13: the progress tracker: stages (done / current / next), % installed overall and per site,
-  // what's blocking work (amber) and what's coming up.
-  var sites=p.sites||[],tot=0,inst=0;sites.forEach(function(x){tot+=x.devices;inst+=x.installed;});var pct=tot?Math.round(inst/tot*100):(prog.percent||0),blockers=(p.constraints||[]).filter(function(k){return k.status==='open';});
-  var tr='<div class="panel" id="cp-tracker" style="margin-bottom:14px;"><div class="panel-header"><span class="panel-title">Progress</span><span class="cp-meta"><b style="color:var(--text-primary);font-size:14px;">'+pct+'%</b> installed'+(tot?' · '+inst+' of '+tot+' devices':'')+'</span></div>';
-  if(p.timeline&&p.timeline.length)tr+='<div class="cp-timeline">'+p.timeline.map(function(st){var w=st.state==='done'?100:st.state==='current'?Math.max(8,prog.percent||0):0;return'<div class="cp-step '+st.state+'"><div class="cp-bar"><i style="width:'+w+'%"></i></div><div class="cp-step-name">'+esc(st.label)+'</div><div>'+(st.state==='done'?(st.date?'Done '+esc(cpShort(st.date)):'Done'):st.state==='current'?'In progress':(st.date?'Planned '+esc(cpShort(st.date)):'Upcoming'))+'</div>'+(st.state==='current'&&blockers.length?'<div class="cp-step-block"><i class="ti ti-alert-triangle"></i> Waiting on '+plural(blockers.length,'item','items')+'</div>':'')+'</div>';}).join('')+'</div>';
-  if(blockers.length)tr+='<div class="cp-blockers">'+blockers.map(function(k){return'<div><i class="ti ti-alert-triangle"></i> <b>'+esc(k.title)+'</b>'+(k.needsFromYou?' · needed from you':'')+(k.site?' · '+esc(k.site):'')+(k.neededBy?' · by '+esc(cpDay(k.neededBy)):'')+'</div>';}).join('')+'</div>';
-  if(sites.length)tr+='<div class="cp-sites">'+sites.map(function(x){return'<div class="cp-site-row"><span class="cp-site-name" title="'+esc(x.name)+'">'+esc(x.name)+'</span><div class="cp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+x.percent+'" aria-label="'+esc(x.name)+' installed"><i style="width:'+x.percent+'%"></i></div><span class="cp-meta">'+x.percent+'% · '+x.installed+' of '+x.devices+'</span></div>';}).join('')+'</div>';
-  var nx=(p.next||[]).slice(0,3);if(nx.length)tr+='<div class="cp-meta" style="margin-top:12px;"><b>Coming up:</b> '+nx.map(function(n){return esc(n.title)+(n.date?' ('+esc(cpShort(n.date))+')':'');}).join(' · ')+'</div>';
-  h+=tr+'</div>';
-  left+=cpNeedsPanel(p);
-  var cos=p.changeOrders||[];if(cos.length)left+='<div class="panel'+(cos.some(function(c){return c.status==='submitted';})?' cp-attn':'')+'"><div class="panel-header"><span class="panel-title">Change orders</span></div>'+cos.map(function(c){var pending=c.status==='submitted',ok=c.status==='approved';return'<div class="cp-row"><div class="cp-row-main"><div class="cp-row-title">'+esc(c.title)+'</div>'+(c.description?'<div class="cp-meta" style="white-space:pre-wrap;">'+esc(c.description)+'</div>':'')+'<div class="cp-meta">'+(pending?'Sent '+esc(cpDay(c.sentAt))+' · waiting for your decision':(ok?'Approved':'Declined')+(c.decidedAt?' '+esc(cpDay(c.decidedAt)):'')+(c.signerName?' by '+esc(c.signerName):'')+(c.note?' · '+esc(c.note):''))+(c.clientCost!=null?' · <b>'+esc(cpCost(c.clientCost))+'</b>':'')+'</div>'+cpCODocs(p.id,c.documents)+'</div>'+(pending?(p.can_decide?'<div class="cp-actions"><button class="btn btn-sm btn-accent" onclick="cpDecide(\''+pid+'\',\''+esc(c.id)+'\',\'approve\')">Approve</button><button class="btn btn-sm" onclick="cpDecide(\''+pid+'\',\''+esc(c.id)+'\',\'decline\')">Decline</button></div>':'<span class="cp-pill warn" title="Your CAMS administrator decides change orders">Waiting on your admin</span>'):'<span class="cp-pill '+(ok?'done':'bad')+'">'+(ok?'Approved':'Declined')+'</span>')+'</div>';}).join('')+'</div>';
-  if((p.assets||[]).length){var asSites=[];p.assets.forEach(function(a){if(asSites.indexOf(a.site)===-1)asSites.push(a.site);});CP.assetView={site:'',status:'',q:''};
-    left+='<div class="panel" id="cp-assets"><div class="panel-header"><span class="panel-title">Assets</span><span class="cp-meta">'+plural(p.assets.length,'device','devices')+'</span></div><div class="cp-asset-filters"><select id="cp-as-site" aria-label="Site" onchange="cpRenderAssets()"><option value="">All sites</option>'+asSites.map(function(x){return'<option value="'+esc(x)+'">'+esc(x)+'</option>';}).join('')+'</select><select id="cp-as-status" aria-label="Status" onchange="cpRenderAssets()"><option value="">All statuses</option>'+CP_ASSET_STATUS.map(function(x){return'<option value="'+x[0]+'">'+x[1]+'</option>';}).join('')+'</select><input type="search" id="cp-as-q" placeholder="Search devices" aria-label="Search devices" oninput="cpRenderAssets()"></div><div id="cp-assets-body"></div></div>';}
-  CP.projProc=null;if((p.orders||[]).length){CP.projProc=cpProcBuild(p.orders);left+=cpProcurementPanel(CP.projProc,'project');}
-  right+='<div class="panel"><div class="panel-header"><span class="panel-title">What\'s next</span></div>'+((p.next||[]).length?p.next.map(function(n){return'<div class="cp-row"><div class="cp-row-main"><div class="cp-row-title">'+esc(n.title)+'</div><div class="cp-meta">'+(n.date?esc(cpDay(n.date)):'Date to be confirmed')+'</div></div></div>';}).join(''):'<div class="cp-unavail">Nothing scheduled yet.</div>')+'</div>';
-  // INT-14: the Handover Pack (complete projects, once E-Tech has released it).
-  var hp=p.handover;if(hp){var hpFiles=(hp.files&&hp.files.length)?hp.files:[{key:'overview',title:'Handover Pack',pages:hp.pages,bytes:hp.pdfBytes}];right='<div class="panel" id="cp-handover"><div class="panel-header"><span class="panel-title"><i class="ti ti-package" style="color:var(--accent);"></i> Handover Pack</span><span class="cp-meta">'+(hp.updated?'Updated ':'Ready ')+esc(cpDay(hp.builtAt))+'</span></div><div class="cp-meta" style="font-size:12px;margin:0 0 10px;">A project overview and one document for each system installed: your devices by site with their as-installed photos, warranties and how to get support.</div>'+hpFiles.map(function(f){return'<div class="cp-row clickable" role="button" tabindex="0" onclick="cpOpenHandover(\''+pid+'\',\'pdf\',\''+esc(f.key)+'\')" onkeydown="if(event.key===\'Enter\')this.click()"><i class="ti ti-file-type-pdf" style="font-size:16px;color:var(--accent);"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(f.title)+'</div><div class="cp-meta">PDF'+(f.pages?' · '+plural(f.pages,'page','pages'):'')+(f.bytes?' · '+cpSize(f.bytes):'')+'</div></div><i class="ti ti-download" style="color:var(--text-muted);"></i></div>';}).join('')+'<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"><button class="btn btn-accent" onclick="cpOpenHandover(\''+pid+'\',\'zip\')"><i class="ti ti-file-zip"></i> Download all (ZIP'+(hp.zipBytes?', '+cpSize(hp.zipBytes):'')+')</button></div></div>'+right;}
-  if((p.documents||[]).length||hp)right+='<div class="panel"><div class="panel-header"><span class="panel-title">Documents</span></div>'+(hp?'<div class="cp-row clickable" role="button" tabindex="0" onclick="cpOpenHandover(\''+pid+'\',\'zip\')" onkeydown="if(event.key===\'Enter\')this.click()"><i class="ti ti-package" style="font-size:16px;color:var(--accent);"></i><div class="cp-row-main"><div class="cp-row-title">Handover Pack (all, ZIP)</div><div class="cp-meta">'+(hp.updated?'Updated ':'')+esc(cpDay(hp.builtAt))+'</div></div></div>':'')+(p.documents||[]).map(function(d){return'<div class="cp-row clickable" role="button" tabindex="0" onclick="cpOpenDoc(\''+pid+'\',\''+esc(d.id)+'\')" onkeydown="if(event.key===\'Enter\')this.click()"><i class="ti ti-file-text" style="font-size:16px;color:var(--accent);"></i><div class="cp-row-main"><div class="cp-row-title">'+esc(d.filename)+'</div><div class="cp-meta">'+esc(cpDay(d.createdAt))+'</div></div></div>';}).join('')+'</div>';
-  right+='<div class="panel"><div class="panel-header"><span class="panel-title">Your E-Tech team</span></div>'+(p.team||[]).map(function(t){return'<div class="cp-row"><span style="width:30px;height:30px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff;flex-shrink:0;background:'+esc(/^#[0-9a-f]{3,8}$/i.test(t.color||'')?t.color:'#0069B8')+';">'+esc(t.initials||'')+'</span><div class="cp-row-main"><div class="cp-row-title">'+esc(t.name)+'</div><div class="cp-meta">'+esc(t.role||'')+'</div></div></div>';}).join('')+'</div>';
-  h+='<div class="cp-grid2"><div>'+left+'</div><div>'+right+'</div></div>';el.innerHTML=h;cpRenderAssets();}
-// INT-13: the project's devices by site, filtered by site, status and a search.
-var CP_ASSET_STATUS=[['planned','Planned','muted'],['ordered','Ordered',''],['delivered','Delivered','warn'],['installed','Installed','done'],['in_cams','In CAMS','info']];
-function cpRenderAssets(){var p=CP.detail,el=document.getElementById('cp-assets-body');if(!p||!el)return;var site=(document.getElementById('cp-as-site')||{}).value||'',st=(document.getElementById('cp-as-status')||{}).value||'',q=((document.getElementById('cp-as-q')||{}).value||'').trim().toLowerCase();
-  var list=(p.assets||[]).filter(function(a){return(!site||a.site===site)&&(!st||a.status===st)&&(!q||[a.name,a.type,a.model,a.manufacturer,a.site].filter(Boolean).join(' ').toLowerCase().indexOf(q)!==-1);}),shown=list.slice(0,300),groups=[],by={};
-  shown.forEach(function(a){if(!by[a.site]){by[a.site]=[];groups.push(a.site);}by[a.site].push(a);});
-  var cls={};CP_ASSET_STATUS.forEach(function(x){cls[x[0]]=x[2];});
-  el.innerHTML=(list.length?'':'<div class="cp-unavail">No devices match.</div>')+groups.map(function(g){return'<div class="cp-po-group"><i class="ti ti-map-pin" style="color:var(--accent);"></i> '+esc(g)+' <span class="cp-meta" style="font-weight:500;">'+by[g].length+'</span></div>'+by[g].map(function(a){return'<div class="cp-row"><div class="cp-row-main"><div class="cp-row-title">'+esc(a.name)+'</div><div class="cp-meta">'+[a.type,a.model,a.manufacturer].filter(Boolean).map(esc).join(' · ')+(a.installedAt?' · installed '+esc(cpDay(a.installedAt)):'')+'</div></div><span class="cp-pill '+(cls[a.status]||'')+'">'+esc(a.statusLabel||a.status)+'</span>'+(a.camsAsset?'<button type="button" class="link-btn" onclick="cpOpenProcAsset(\''+esc(a.camsAsset.type)+'\','+Number(a.camsAsset.id)+')">View in CAMS →</button>':'')+'</div>';}).join('');}).join('')+(list.length>shown.length?'<div class="cp-meta" style="margin-top:8px;">Showing '+shown.length+' of '+list.length+'. Search or pick a site to narrow the list.</div>':'');}
-// INT-13: something E-Tech needs from the client: Mark arranged (note, date, file) or Ask a question.
-function cpFindNeed(cid){return((CP.detail&&CP.detail.constraints)||[]).concat((CP.list&&CP.list.needs)||[]).find(function(k){return k.id===cid;});}
-function cpNeedsPanel(p){var needs=(p.constraints||[]).filter(function(k){return k.needsFromYou&&k.status==='open'&&!cpGone('need:'+k.id,k.neededBy);});return needs.length?'<div class="panel cp-attn" id="cp-needs"><div class="panel-header"><span class="panel-title"><i class="ti ti-hand-stop"></i> Needs from you</span></div>'+needs.map(function(k){return cpNeedRow(k,p.id,false);}).join('')+'</div>':'';}
+  try{p=await apiCall('/client-portal/projects/'+encodeURIComponent(id));}catch(err){if(CP.detailId!==id)return;el.innerHTML='<div class="pv"><div class="pv-crumb"><a role="link" tabindex="0" onclick="cpBackToList()">Projects</a></div><div class="panel">'+(/unavailable/i.test(err.message)?cpUnavailable():'<div class="cp-unavail">'+esc(err.message)+'</div>')+'</div></div>';return;}
+  if(CP.detailId!==id||currentTab!=='projects')return;CP.detail=p;CP.devSite='';CP.devAll=false;var pid=esc(p.id),done=p.stage==='complete',prog=p.progress||{percent:0},tot=0,inst=0;
+  // % installed, as on the project's card: installed (or in CAMS) devices over all of them, by site.
+  (p.sites||[]).forEach(function(x){tot+=x.devices;inst+=x.installed;});if(tot)prog={percent:Math.round(inst/tot*100)};
+  var lead=(p.team||[]).filter(function(t){return t.role==='Project lead';})[0],sites=(p.siteNames&&p.siteNames.length)?p.siteNames:(p.sites||[]).map(function(x){return x.name;});if(!sites.length&&p.site)sites=[p.site];
+  var h='<div class="pv"><div class="pv-crumb"><a role="link" tabindex="0" onclick="cpBackToList()" onkeydown="if(event.key===\'Enter\')cpBackToList()">Projects</a> <span class="pv-muted">/ '+esc(p.name)+'</span></div>';
+  h+='<header class="pv-card pv-phead"><div class="pv-proj-top"><div style="min-width:0;"><h2 class="pv-h1" style="font-size:26px;">'+esc(p.name)+'</h2><div class="pv-muted" style="font-size:14px;margin-top:6px;">'+[sites.join(', '),lead?'E-Tech lead: '+lead.name:'',done&&p.completedAt?'Completed '+cpShort(p.completedAt):''].filter(Boolean).map(esc).join(' · ')+'</div></div>'+pvStageChip({stage:p.stage,stageLabel:p.stageLabel,completed:done})+'</div>';
+  if(p.timeline&&p.timeline.length)h+='<ol class="pv-tl" aria-label="Project stages">'+p.timeline.map(function(st){var cur=st.state==='current',pct=cur?(p.stage==='installation'?(prog.percent||0):50):0,w=st.state==='done'?100:pct;
+    var sub=st.state==='done'?(st.date?cpShort(st.date):'Done'):cur?[st.date?'Since '+cpShort(st.date):'In progress',p.stage==='installation'?pct+'%':''].filter(Boolean).join(' · '):(st.date?'Planned '+cpShort(st.date):'');
+    return'<li'+(cur?' aria-current="step"':'')+' class="'+st.state+'"><div class="pv-tl-bar"><span style="width:'+w+'%"></span></div><div class="pv-tl-name">'+esc(st.label)+'</div><div class="pv-muted pv-tl-sub">'+esc(sub)+'</div></li>';}).join('')+'</ol>';
+  h+='</header>'+pvNeedsPanel(p);
+  var left='',right='',srows=p.sites||[];
+  if(srows.length)left+='<section class="pv-card pv-sec" aria-labelledby="pv-prog-h"><h3 class="pv-h2" id="pv-prog-h">Progress by site</h3><div class="pv-sites">'+srows.map(function(x){return'<div><div class="pv-site-top"><span>'+esc(x.name)+'</span><span class="pv-muted">'+x.installed+' of '+x.devices+' installed</span></div><div class="pv-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+x.percent+'" aria-label="'+esc(x.name)+' installed"><span style="width:'+x.percent+'%"></span></div>'+((x.blockedBy||[]).length?'<div class="pv-amber-note">Waiting on you: '+esc(x.blockedBy.join(', '))+'</div>':'')+'</div>';}).join('')+'</div></section>';
+  if((p.assets||[]).length)left+='<section class="pv-card pv-sec" aria-labelledby="pv-dev-h" id="pv-devices"></section>';
+  // Devices: counts by order step, X of Y delivered, and what arrives next.
+  var d=p.delivery;if(d&&d.total){var a=(d.arriving||[])[0],left2=d.total-d.delivered,STEPS=[['ordered','Ordered'],['shipped','Shipped'],['arrived_jamaica','In Jamaica'],['received','Received'],['on_site','On site']];
+    right+='<section class="pv-card pv-sec" aria-labelledby="pv-del-h"><h3 class="pv-h2" id="pv-del-h">Devices <span class="pv-muted pv-h2-sub">· '+d.delivered+' of '+d.total+' delivered</span></h3><div class="pv-counts">'+STEPS.map(function(s){var n=(d.byStage||{})[s[0]]||0;return'<div><div class="pv-count'+(s[0]==='on_site'&&n?' green':'')+'">'+n+'</div><div class="pv-muted pv-count-l">'+s[1]+'</div></div>';}).join('')+'</div>';
+    if(a){var what=[a.names&&a.names.length?pvArrivalWhat(a.names):'',a.count>=left2&&(d.arriving||[]).length===1?(left2===1?'the last one for this project':'the last ones for this project'):''].filter(Boolean).join(', ');
+      right+='<div class="pv-arrive"><i class="ti ti-truck-delivery" aria-hidden="true"></i><div><b>'+esc(plural(a.count,'device','devices'))+' arrive'+(a.count===1?'s':'')+' '+esc(cpShort(a.date))+'</b>'+(what?'<span class="pv-muted"> · '+esc(what)+'</span>':'')+'</div></div>';}
+    else if(d.onOrder)right+='<div class="pv-arrive"><i class="ti ti-package" aria-hidden="true"></i><div class="pv-muted">'+esc(plural(d.onOrder,'device','devices')+' still on order')+'</div></div>';
+    right+='</section>';}
+  var cu=p.comingUp||[];if(cu.length)right+='<section class="pv-card pv-sec" aria-labelledby="pv-next-h"><h3 class="pv-h2" id="pv-next-h">Coming up</h3><div class="pv-coming">'+cu.map(function(n){return'<div><span class="pv-dot'+(n.kind==='needed'?' amber':'')+'" aria-hidden="true"></span><div><div class="pv-coming-t">'+esc(cpShort(n.date)+' · '+n.title)+'</div>'+(n.detail?'<div class="pv-muted" style="font-size:13px;">'+esc(n.detail)+'</div>':'')+'</div></div>';}).join('')+'</div></section>';
+  var cos=p.changeOrders||[];if(cos.length)right+='<section class="pv-card pv-sec" aria-labelledby="pv-co-h"><h3 class="pv-h2" id="pv-co-h">Change orders</h3>'+cos.map(function(c){var pending=c.status==='submitted',ok=c.status==='approved';
+    return'<div class="pv-co"><div class="pv-co-top"><div style="flex:1;min-width:0;"><div class="pv-co-t">'+esc(c.title)+'</div><div class="pv-muted" style="font-size:13px;">'+(pending?'Sent '+esc(cpShort(c.sentAt))+' · waiting for your decision':(ok?'Approved':'Declined')+(c.decidedAt?' '+esc(cpShort(c.decidedAt)):'')+(c.signerName?' by '+esc(c.signerName):''))+'</div>'+(pending&&c.description?'<div class="pv-muted" style="font-size:13px;white-space:pre-wrap;margin-top:4px;">'+esc(c.description)+'</div>':'')+cpCODocs(p.id,c.documents)+'</div>'+(pending?pvChip(p.can_decide?'Waiting on you':'Waiting on your admin','amber'):pvChip(ok?'Approved':'Declined',ok?'green':'red'))+'</div>'+(pending&&p.can_decide?'<div class="pv-co-act"><button class="pv-btn" onclick="cpDecide(\''+pid+'\',\''+esc(c.id)+'\',\'decline\')">Decline</button><button class="pv-btn primary" onclick="cpDecide(\''+pid+'\',\''+esc(c.id)+'\',\'approve\')">Approve</button></div>':'')+'</div>';}).join('')+'</section>';
+  // Documents, with the Handover pack once the project is complete and E-Tech has released it.
+  var hp=p.handover,docs=p.documents||[];if(docs.length||hp){var hpFiles=hp?((hp.files&&hp.files.length)?hp.files:[{key:'overview',title:'Handover pack',pages:hp.pages,bytes:hp.pdfBytes}]):[];
+    right+='<section class="pv-card pv-sec" aria-labelledby="pv-docs-h" id="cp-handover"><h3 class="pv-h2" id="pv-docs-h">Documents</h3><div class="pv-docs">'+(hp?'<div class="pv-muted" style="font-size:12px;font-weight:600;margin:6px 0 2px;">Handover pack · '+(hp.updated?'updated ':'')+esc(cpShort(hp.builtAt))+'</div>'+hpFiles.map(function(f){return'<a role="button" tabindex="0" onclick="cpOpenHandover(\''+pid+'\',\'pdf\',\''+esc(f.key)+'\')" onkeydown="if(event.key===\'Enter\')this.click()"><i class="ti ti-file-type-pdf" aria-hidden="true"></i><span>'+esc(f.title)+'</span><span class="pv-muted pv-doc-meta">'+(f.pages?plural(f.pages,'page','pages'):'')+'</span></a>';}).join('')+'<a role="button" tabindex="0" onclick="cpOpenHandover(\''+pid+'\',\'zip\')" onkeydown="if(event.key===\'Enter\')this.click()"><i class="ti ti-file-zip" aria-hidden="true"></i><span>Download all (ZIP'+(hp.zipBytes?', '+cpSize(hp.zipBytes):'')+')</span></a>'+(docs.length?'<div class="pv-muted" style="font-size:12px;font-weight:600;margin:10px 0 2px;">Shared with you</div>':''):'')
+      +docs.map(function(x){return'<a role="button" tabindex="0" onclick="cpOpenDoc(\''+pid+'\',\''+esc(x.id)+'\')" onkeydown="if(event.key===\'Enter\')this.click()"><i class="ti ti-file-text" aria-hidden="true"></i><span>'+esc(x.filename)+'</span></a>';}).join('')+'</div></section>';}
+  // Your E-Tech team: names and roles only.
+  if((p.team||[]).length)right+='<section class="pv-card pv-sec" aria-labelledby="pv-team-h"><h3 class="pv-h2" id="pv-team-h">Your E-Tech team</h3><div class="pv-team">'+p.team.map(function(t,i){return'<div><span class="pv-av'+(i%2?' blue':' green')+'" aria-hidden="true">'+esc(t.initials||'')+'</span><div><div class="pv-team-n">'+esc(t.name)+'</div><div class="pv-muted" style="font-size:13px;">'+esc(t.role||'')+'</div></div></div>';}).join('')+'</div></section>';
+  h+='<div class="pv-grid"><div class="pv-col">'+left+'</div><div class="pv-col">'+right+'</div></div></div>';el.innerHTML=h;pvRenderDevices();}
+// "Yard camera #6–#9" when the arriving devices share a name (EEST sends the names to client admins).
+function pvArrivalWhat(names){var g={},order=[],loose=[];names.forEach(function(n){var m=/^(.*?)\s*#(\d+)$/.exec(n);if(m){if(!g[m[1]]){g[m[1]]=[];order.push(m[1]);}g[m[1]].push(+m[2]);}else loose.push(n);});
+  var parts=order.map(function(b){var x=g[b].sort(function(a,c){return a-c;});return x.length===1?b+' #'+x[0]:(x[x.length-1]-x[0]===x.length-1?b+' #'+x[0]+'–#'+x[x.length-1]:x.length+' × '+b);}).concat(loose);
+  return parts.length>3?parts.slice(0,3).join(', ')+' and '+(parts.length-3)+' more':parts.join(', ');}
+// Your devices: site filter chips, the first rows and "Show all N devices".
+var PV_DEV_FIRST=8;
+function pvDevStatus(a){if(a.status==='in_cams')return pvChip('In CAMS','green');if(a.status==='installed')return pvChip('Installed','green');if(a.waitingOnYou)return pvChip('Waiting on you','amber');if(a.status==='delivered')return pvChip('Delivered','');if(a.arrives)return pvChip('Arrives '+cpShort(a.arrives),'blue');if(a.status==='ordered')return pvChip('On order','');return pvChip('Planned','');}
+function pvRenderDevices(){var p=CP.detail,el=document.getElementById('pv-devices');if(!p||!el)return;var all=p.assets||[],sites=[];all.forEach(function(a){if(sites.indexOf(a.site)===-1)sites.push(a.site);});
+  var list=all.filter(function(a){return!CP.devSite||a.site===CP.devSite;}),shown=CP.devAll?list:list.slice(0,PV_DEV_FIRST);
+  var h='<div class="pv-dev-head"><h3 class="pv-h2" id="pv-dev-h">Your devices <span class="pv-muted pv-h2-sub">· '+all.length+'</span></h3>'+(sites.length>1?'<div class="pv-filters" role="group" aria-label="Filter devices by site"><button type="button" aria-pressed="'+(!CP.devSite)+'" onclick="pvDevSite(-1)">All sites</button>'+sites.map(function(s,i){return'<button type="button" aria-pressed="'+(CP.devSite===s)+'" onclick="pvDevSite('+i+')">'+esc(s)+'</button>';}).join('')+'</div>':'')+'</div>';
+  h+='<div class="pv-table-wrap"><table class="pv-table"><thead><tr><th scope="col">Device</th><th scope="col">Site</th><th scope="col">Model</th><th scope="col">Status</th></tr></thead><tbody>'+shown.map(function(a){return'<tr><td class="pv-dev-n">'+(a.camsAsset?'<a role="link" tabindex="0" onclick="cpOpenProcAsset(\''+esc(a.camsAsset.type)+'\','+Number(a.camsAsset.id)+')" onkeydown="if(event.key===\'Enter\')this.click()">'+esc(a.name)+'</a>':esc(a.name))+'</td><td class="pv-muted">'+esc(a.site||'')+'</td><td class="pv-muted">'+esc(a.model||a.type||'')+'</td><td>'+pvDevStatus(a)+'</td></tr>';}).join('')+'</tbody></table></div>';
+  if(list.length>PV_DEV_FIRST)h+='<button type="button" class="pv-link" onclick="CP.devAll=!CP.devAll;pvRenderDevices()">'+(CP.devAll?'Show fewer':'Show all '+list.length+' devices')+'</button>';
+  el.innerHTML=h;}
+function pvDevSite(i){var p=CP.detail,sites=[];(p.assets||[]).forEach(function(a){if(sites.indexOf(a.site)===-1)sites.push(a.site);});CP.devSite=i<0?'':sites[i]||'';CP.devAll=false;pvRenderDevices();}
+// Needs from you on the project page (FEAT-020: leaves at once when acted on; × hides it).
+function pvNeedsPanel(p){var needs=(p.constraints||[]).filter(function(k){return k.needsFromYou&&k.status==='open'&&!cpGone('need:'+k.id,k.neededBy);});if(!needs.length)return'';var pid=esc(p.id);
+  return'<section class="pv-card pv-needs" id="cp-needs" aria-labelledby="pv-needs-h"><div class="pv-needs-head"><h3 class="pv-h2" id="pv-needs-h">Needs from you</h3>'+pvChip(String(needs.length),'amber')+'</div>'+needs.map(function(k){var cid=esc(k.id),sub=[k.site?esc(k.site):'',k.neededBy?'Needed by '+esc(cpShort(k.neededBy)):''].filter(Boolean).join(' · ');
+    return'<div class="pv-need"><div style="flex:1;min-width:0;"><div class="pv-need-t">'+esc(k.title)+'</div>'+(sub?'<div class="pv-muted" style="font-size:13px;margin-top:3px;">'+sub+'</div>':'')+(k.details?'<div class="pv-muted" style="font-size:13px;margin-top:3px;white-space:pre-wrap;">'+esc(k.details)+'</div>':'')+(k.blocksWork?'<div class="pv-amber-note" style="margin-top:4px;">Installation there waits on this.</div>':'')+'</div><div class="pv-need-act"><button type="button" class="pv-btn" onclick="cpNeedAct(\''+pid+'\',\''+cid+'\',\'question\')">Ask a question</button><button type="button" class="pv-btn primary" onclick="cpNeedAct(\''+pid+'\',\''+cid+'\',\'arranged\')">Mark arranged</button>'+cpX('need:'+k.id,k.neededBy).replace('class="cp-dismiss"','class="cp-dismiss pv-x"')+'</div></div>';}).join('')+'</section>';}
 function cpNeedRow(k,projectId,withProject){var pid=esc(projectId),cid=esc(k.id),meta=[withProject?'<a class="link-btn" style="padding:0;font-size:11px;" onclick="openClientProject(\''+pid+'\')">'+esc(k.projectName||'Project')+'</a>':'',k.site?esc(k.site):'',k.neededBy?'needed by '+esc(cpDay(k.neededBy)):''].filter(Boolean).join(' · ');
   return'<div class="cp-row" style="align-items:flex-start;"><div class="cp-row-main"><div class="cp-row-title">'+esc(k.title)+'</div>'+(meta?'<div class="cp-meta">'+meta+'</div>':'')+(k.details?'<div class="cp-meta" style="white-space:pre-wrap;">'+esc(k.details)+'</div>':'')+(k.status==='arranged'?'<div class="cp-meta" style="color:var(--success);"><i class="ti ti-check"></i> You marked this arranged'+(k.arrangedAt?' on '+esc(cpDay(k.arrangedAt)):'')+'. E-Tech will confirm.</div>':'')+'</div><div class="cp-actions">'+(k.status==='open'?'<button class="btn btn-sm btn-accent" onclick="cpNeedAct(\''+pid+'\',\''+cid+'\',\'arranged\')">Mark arranged</button>':'')+'<button class="btn btn-sm" onclick="cpNeedAct(\''+pid+'\',\''+cid+'\',\'question\')">Ask a question</button>'+(k.status==='open'?cpX('need:'+k.id,k.neededBy):'')+'</div></div>';}
 function cpNeedAct(projectId,cid,mode){var k=cpFindNeed(cid);if(!k)return;var arr=mode==='arranged',m=document.getElementById('cp-need-modal');
