@@ -1,0 +1,8 @@
+# Scratch files from builds and checks (INT-20) - never commit
+render.py
+seed
+seed.sql
+p-text*
+*.sample.pdf
+*.sample.zip
+tmp/
