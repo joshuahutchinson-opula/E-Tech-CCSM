@@ -2568,12 +2568,25 @@ app.put('/api/integrations/eest/clients/:id', eestAuth, async (req, res) => {
 // ---- Zones (EEST sites) ----
 const EEST_ZONE_TABLES = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors'];
 
+// The site names CAMS shows come from the client's assets. Any asset site
+// name not yet in the zones table is added (named by the INT-21 rule, with the
+// assets renamed to match), so the list EEST copies is the list CAMS shows.
+const ASSET_SITE_TABLES = ['cameras', 'doors', 'servers', 'switches', 'storage', 'intrusion', 'stations', 'monitors', 'other_equipment', 'software'];
+async function addAssetSiteZones(clientId) {
+  const names = (await pool.query(ASSET_SITE_TABLES.map(t => `SELECT DISTINCT zone FROM ${t} WHERE client_id=$1 AND zone IS NOT NULL AND btrim(zone) <> ''`).join(' UNION '), [clientId])).rows.map(r => r.zone);
+  for (const raw of names) {
+    const name = siteNameCase(raw);
+    if (name !== raw) for (const t of ASSET_SITE_TABLES) await pool.query(`UPDATE ${t} SET zone=$1 WHERE client_id=$2 AND zone=$3`, [name, clientId, raw]);
+    await pool.query('INSERT INTO zones (client_id, name) VALUES ($1, $2) ON CONFLICT (client_id, name) DO NOTHING', [clientId, name]);
+  }
+}
+
 // The client's zones with their EEST site links.
 app.get('/api/integrations/eest/zone-links', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const clientId = Number(req.query.client_id);
   if (!Number.isInteger(clientId) || clientId <= 0) return res.status(400).json({ error: 'client_id required' });
-  try { res.json((await pool.query('SELECT id, name, eest_site_id FROM zones WHERE client_id=$1 ORDER BY name', [clientId])).rows); }
+  try { await addAssetSiteZones(clientId); res.json((await pool.query('SELECT id, name, eest_site_id FROM zones WHERE client_id=$1 ORDER BY name', [clientId])).rows); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
