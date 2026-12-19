@@ -199,6 +199,10 @@ pool.connect((err, client, release) => {
     runSchema(SERVICE_DUE_SCHEMA)
       .then(() => console.log('✅ Next service due columns ready'))
       .catch(e => console.error('❌ Could not add next service due columns:', e.message));
+    // FEAT-013: two-factor sign-in for client accounts (also in migrations/029).
+    runSchema(TWO_FACTOR_SCHEMA)
+      .then(() => console.log('✅ Two-factor sign-in columns ready'))
+      .catch(e => console.error('❌ Could not set up two-factor sign-in:', e.message));
     // Camera login, admin only (also in migrations/010). Then, once ever,
     // logins written in camera comments are moved into the new fields.
     runSchema(CAMERA_LOGIN_SCHEMA)
@@ -730,6 +734,16 @@ const loginRateLimit = rateLimit({
   message: { error: 'Too many login attempts. Try again in a few minutes.' }
 });
 
+// FEAT-013: two-factor steps and settings have their own allowance, so the code step doesn't use up
+// the password sign-in's. Each sign-in attempt also allows only 5 wrong codes.
+const twoFactorRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many attempts. Try again in a few minutes.' }
+});
+
 const inviteRateLimit = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
@@ -759,6 +773,440 @@ app.get('/api/health', (req, res) => {
 // AUTH
 // ============================================================
 
+// ============================================================
+// TWO-FACTOR SIGN-IN FOR CLIENT ACCOUNTS (FEAT-013)
+// ============================================================
+// Client admins must use it; client users may turn it on (or their client admin can require it for
+// the whole team). Staff (Microsoft, or the staff password logins) are not affected.
+// Two methods: a 6-digit code emailed after the password (the default: works 10 minutes, once), or
+// an authenticator app (TOTP, RFC 6238) with 10 one-time recovery codes. "Trust this device for
+// 30 days" sets an httpOnly cookie for that browser, ended by a password change, a reset or "sign
+// out trusted devices" (users.twofa_trust_epoch goes up). Codes are stored only as keyed hashes,
+// authenticator secrets only encrypted (AES-256-GCM); neither is ever logged or shown again.
+// A password reset or an invite never skips it. Every event goes to the activity log.
+
+const TWO_FACTOR_SCHEMA = [
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_method TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_secret_enc TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_pending_enc TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_recovery JSONB`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_trust_epoch INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_set_at TIMESTAMP`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_last_step BIGINT`,
+  `ALTER TABLE clients ADD COLUMN IF NOT EXISTS require_2fa_users BOOLEAN NOT NULL DEFAULT false`,
+  `CREATE TABLE IF NOT EXISTS twofa_challenges (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    purpose TEXT NOT NULL,
+    method TEXT NOT NULL,
+    code_hash TEXT,
+    code_expires_at TIMESTAMP,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sends INTEGER NOT NULL DEFAULT 0,
+    expires_at TIMESTAMP NOT NULL,
+    used_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS twofa_challenges_user_idx ON twofa_challenges (user_id)`,
+];
+
+const TWOFA_CODE_MINUTES = 10;
+const TWOFA_MAX_ATTEMPTS = 5;
+const TWOFA_MAX_SENDS = 5;
+const TWOFA_TRUST_DAYS = 30;
+const TWOFA_RECOVERY_COUNT = 10;
+const TWOFA_ISSUER = 'CAMS (E-Tech)';
+
+// The key for secrets and code hashes: TWOFA_ENCRYPTION_KEY if set, else derived from JWT_SECRET.
+function twoFactorKey() {
+  return crypto.createHash('sha256').update('cams-2fa|' + (process.env.TWOFA_ENCRYPTION_KEY || process.env.JWT_SECRET || '')).digest();
+}
+const twoFactorHash = (...parts) => crypto.createHmac('sha256', twoFactorKey()).update(parts.join('|')).digest('hex');
+function twoFactorEncrypt(text) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', twoFactorKey(), iv);
+  const enc = Buffer.concat([c.update(String(text), 'utf8'), c.final()]);
+  return ['v1', iv.toString('base64'), c.getAuthTag().toString('base64'), enc.toString('base64')].join(':');
+}
+function twoFactorDecrypt(blob) {
+  try {
+    const [v, iv, tag, data] = String(blob || '').split(':');
+    if (v !== 'v1') return null;
+    const d = crypto.createDecipheriv('aes-256-gcm', twoFactorKey(), Buffer.from(iv, 'base64'));
+    d.setAuthTag(Buffer.from(tag, 'base64'));
+    return Buffer.concat([d.update(Buffer.from(data, 'base64')), d.final()]).toString('utf8');
+  } catch (err) { return null; }
+}
+
+// --- TOTP (RFC 6238: SHA-1, 6 digits, 30 seconds) ---
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32Encode(buf) {
+  let bits = 0, value = 0, out = '';
+  for (const byte of buf) { value = (value << 8) | byte; bits += 8; while (bits >= 5) { out += B32[(value >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+function base32Decode(str) {
+  const clean = String(str || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0, value = 0; const out = [];
+  for (const ch of clean) { value = (value << 5) | B32.indexOf(ch); bits += 5; if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; } }
+  return Buffer.from(out);
+}
+function totpAt(secretB32, step) {
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const h = crypto.createHmac('sha1', base32Decode(secretB32)).update(msg).digest();
+  const o = h[h.length - 1] & 15;
+  return String((((h[o] & 127) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]) % 1000000).padStart(6, '0');
+}
+// The matching time step (one either side allowed for clock drift), or null.
+function totpStep(secretB32, code, lastStep) {
+  const now = Math.floor(Date.now() / 30000);
+  for (const s of [now, now - 1, now + 1]) {
+    if (lastStep != null && s <= Number(lastStep)) continue;
+    const want = totpAt(secretB32, s);
+    if (want.length === code.length && crypto.timingSafeEqual(Buffer.from(want), Buffer.from(code))) return s;
+  }
+  return null;
+}
+
+// "ABCD-EFGH": 8 characters from an alphabet without look-alikes.
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newRecoveryCodes() {
+  const codes = [];
+  for (let i = 0; i < TWOFA_RECOVERY_COUNT; i++) {
+    let s = '';
+    for (const b of crypto.randomBytes(8)) s += RECOVERY_ALPHABET[b % RECOVERY_ALPHABET.length];
+    codes.push(s.slice(0, 4) + '-' + s.slice(4));
+  }
+  return codes;
+}
+const normaliseRecovery = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const recoveryHash = (userId, code) => twoFactorHash('recovery', userId, normaliseRecovery(code));
+
+function maskEmail(email) {
+  const [local, domain] = String(email || '').split('@');
+  if (!domain) return '';
+  return (local.length <= 2 ? local[0] + '*' : local[0] + '*'.repeat(Math.min(6, local.length - 2)) + local[local.length - 1]) + '@' + domain;
+}
+
+async function twoFactorRequired(u) {
+  if (u.role === 'client_admin') return true;
+  if (u.role !== 'client_user') return false;
+  const c = (await pool.query('SELECT require_2fa_users FROM clients WHERE id=$1', [u.client_id])).rows[0];
+  return !!(c && c.require_2fa_users);
+}
+
+// --- Trusted devices: one httpOnly cookie per account and browser ---
+function readCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+const trustCookieName = u => `cams_trust_${u.id}`;
+function isTrustedDevice(req, u) {
+  const v = readCookies(req)[trustCookieName(u)];
+  if (!v) return false;
+  try {
+    const t = jwt.verify(v, process.env.JWT_SECRET);
+    return t.t === 'trust' && t.uid === u.id && t.ep === (u.twofa_trust_epoch || 0);
+  } catch (err) { return false; }
+}
+function setTrustCookie(req, res, u) {
+  const v = jwt.sign({ t: 'trust', uid: u.id, ep: u.twofa_trust_epoch || 0 }, process.env.JWT_SECRET, { expiresIn: `${TWOFA_TRUST_DAYS}d` });
+  res.append('Set-Cookie', `${trustCookieName(u)}=${encodeURIComponent(v)}; Max-Age=${TWOFA_TRUST_DAYS * 86400}; Path=/api/auth; HttpOnly; SameSite=Strict${req.secure ? '; Secure' : ''}`);
+}
+
+// --- Challenges: one sign-in (or setup) attempt, identified by a random token the browser holds ---
+async function newChallenge(u, purpose, method) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const row = (await pool.query(
+    `INSERT INTO twofa_challenges (user_id, token_hash, purpose, method, expires_at) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '${TWOFA_CODE_MINUTES + 5} minutes') RETURNING id`,
+    [u.id, crypto.createHash('sha256').update(token).digest('hex'), purpose, method])).rows[0];
+  // Older open attempts for this person stop working.
+  await pool.query('UPDATE twofa_challenges SET used_at = NOW() WHERE user_id=$1 AND id<>$2 AND used_at IS NULL', [u.id, row.id]);
+  return { id: row.id, token };
+}
+async function findChallenge(token) {
+  if (typeof token !== 'string' || !token) return null;
+  const c = (await pool.query(
+    'SELECT * FROM twofa_challenges WHERE token_hash=$1 AND used_at IS NULL AND expires_at > NOW()',
+    [crypto.createHash('sha256').update(token).digest('hex')])).rows[0];
+  return c && c.attempts < TWOFA_MAX_ATTEMPTS ? c : null;
+}
+
+// Emails a new 6-digit code for the challenge (the earlier one stops working). False when it
+// couldn't be sent.
+async function sendTwoFactorCode(u, challengeId) {
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  const r = await pool.query(
+    `UPDATE twofa_challenges SET code_hash=$2, code_expires_at = NOW() + INTERVAL '${TWOFA_CODE_MINUTES} minutes', sends = sends + 1 WHERE id=$1 AND sends < ${TWOFA_MAX_SENDS} RETURNING id`,
+    [challengeId, twoFactorHash('email', challengeId, code)]);
+  if (!r.rowCount) return false;
+  const graphToken = await getValidGraphToken().catch(() => null);
+  if (!graphToken) { console.error('Cannot send a sign-in code: no Graph token for the shared mailbox'); return false; }
+  const body = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2937;line-height:1.5;">
+<p>Your CAMS sign-in code is:</p>
+<p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:8px 0;">${code}</p>
+<p>It works for ${TWOFA_CODE_MINUTES} minutes, once. If you didn't just try to sign in to CAMS, change your password and tell E-Tech.</p>
+<p>E-Tech Systems Support</p>
+</div>`;
+  return sendEmailNotification(u.email, 'Your CAMS sign-in code', body, `Bearer ${graphToken}`);
+}
+
+// After the password (sign-in, invite or reset): answers with a challenge when a code is needed,
+// and returns true; false when the person can be signed in straight away.
+async function startTwoFactor(req, res, u, purpose) {
+  if (u.role !== 'client_admin' && u.role !== 'client_user') return false;
+  const enabled = u.twofa_method === 'email' || u.twofa_method === 'app';
+  const required = await twoFactorRequired(u);
+  if (!enabled && !required) return false;
+  if (enabled && isTrustedDevice(req, u)) {
+    await logActivity(u.client_id, u.email, '2FA', 'Signed in on a trusted device (no code needed)');
+    return false;
+  }
+  // Not set up yet but required: set up with an emailed code (confirming it turns it on).
+  const method = enabled ? u.twofa_method : 'email';
+  const ch = await newChallenge(u, enabled ? purpose : 'setup', method);
+  if (method === 'email' && !(await sendTwoFactorCode(u, ch.id))) {
+    res.status(503).json({ error: "We couldn't email your sign-in code. Try again in a few minutes." });
+    return true;
+  }
+  if (!enabled) await logActivity(u.client_id, u.email, '2FA', 'Asked to set up two-factor sign-in (code emailed)');
+  res.json({ twofa_required: true, challenge: ch.token, method, setup: !enabled, email_hint: method === 'email' ? maskEmail(u.email) : undefined });
+  return true;
+}
+
+// The signed-in answer for a client account (as the password sign-in has always given).
+async function clientSignIn(u, note) {
+  const token = jwt.sign({ id: u.id, role: u.role }, process.env.JWT_SECRET, { expiresIn: '42d' });
+  const clientName = await getClientNameById(u.client_id);
+  await logActivity(u.client_id, u.email, 'Login', `${u.role === 'client_admin' ? 'Client admin' : 'Client user'} logged in${note ? ' ' + note : ''}`);
+  return { token, onboarding_required: onboardingRequired(u), name_required: nameRequired(u), user: { id: u.id, username: u.email, email: u.email, first_name: u.first_name || '', last_name: u.last_name || '', name: personName(u), client_id: u.client_id, client_name: clientName, role: u.role, photo_url: null } };
+}
+
+// Checks a code against a challenge: { ok, how } or { error }. Wrong codes count towards the limit.
+async function checkTwoFactorCode(ch, u, rawCode) {
+  const code = String(rawCode || '').trim();
+  const digits = code.replace(/\s+/g, '');
+  let how = null;
+  if (/^\d{6}$/.test(digits)) {
+    if (ch.method === 'email') {
+      if (ch.code_hash && ch.code_expires_at && new Date(ch.code_expires_at) > new Date()) {
+        const want = Buffer.from(ch.code_hash), got = Buffer.from(twoFactorHash('email', ch.id, digits));
+        if (want.length === got.length && crypto.timingSafeEqual(want, got)) how = 'email code';
+      }
+    } else if (ch.method === 'app') {
+      const secret = twoFactorDecrypt(u.twofa_secret_enc);
+      const step = secret ? totpStep(secret, digits, u.twofa_last_step) : null;
+      if (step != null) { await pool.query('UPDATE users SET twofa_last_step=$2 WHERE id=$1', [u.id, step]); how = 'authenticator app'; }
+    }
+  } else if (normaliseRecovery(code).length === 8 && u.twofa_method === 'app') {
+    // A recovery code works once: it's taken off the list as it's used.
+    const h = recoveryHash(u.id, code);
+    const r = await pool.query(
+      `UPDATE users SET twofa_recovery = (SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM jsonb_array_elements_text(twofa_recovery) x WHERE x <> $2)
+       WHERE id=$1 AND twofa_recovery ? $2 RETURNING jsonb_array_length(twofa_recovery) AS left`, [u.id, h]);
+    if (r.rowCount) how = `recovery code (${r.rows[0].left} left)`;
+  }
+  if (how) return { ok: true, how };
+  const a = await pool.query('UPDATE twofa_challenges SET attempts = attempts + 1 WHERE id=$1 RETURNING attempts', [ch.id]);
+  const left = TWOFA_MAX_ATTEMPTS - (a.rows[0] ? a.rows[0].attempts : TWOFA_MAX_ATTEMPTS);
+  await logActivity(u.client_id, u.email, '2FA', 'Wrong two-factor code entered');
+  if (left <= 0) {
+    await pool.query('UPDATE twofa_challenges SET used_at = NOW() WHERE id=$1', [ch.id]);
+    return { error: 'Too many wrong codes. Start again.', restart: true };
+  }
+  return { error: `That code isn't right${ch.method === 'email' ? ' or has expired' : ''}. ${left} ${left === 1 ? 'try' : 'tries'} left.` };
+}
+
+// POST { challenge, code, trust } — the second step of signing in (or of an invite or reset).
+app.post('/api/auth/login/2fa', twoFactorRateLimit, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const b = req.body || {};
+  try {
+    const ch = await findChallenge(b.challenge);
+    if (!ch || !['login', 'setup'].includes(ch.purpose)) return res.status(410).json({ error: 'This sign-in has expired. Start again.', restart: true });
+    const u = (await pool.query('SELECT * FROM users WHERE id=$1', [ch.user_id])).rows[0];
+    if (!u || u.status !== 'active') return res.status(410).json({ error: 'This sign-in has expired. Start again.', restart: true });
+    const result = await checkTwoFactorCode(ch, u, b.code);
+    if (!result.ok) return res.status(result.restart ? 410 : 401).json({ error: result.error, restart: !!result.restart });
+    await pool.query('UPDATE twofa_challenges SET used_at = NOW() WHERE id=$1', [ch.id]);
+    if (ch.purpose === 'setup') {
+      await pool.query("UPDATE users SET twofa_method='email', twofa_set_at=NOW() WHERE id=$1 AND twofa_method IS NULL", [u.id]);
+      await logActivity(u.client_id, u.email, '2FA', 'Two-factor sign-in set up (emailed code)');
+      u.twofa_method = u.twofa_method || 'email';
+    }
+    if (b.trust === true) {
+      setTrustCookie(req, res, u);
+      await logActivity(u.client_id, u.email, '2FA', `Trusted this device for ${TWOFA_TRUST_DAYS} days`);
+    }
+    res.json(await clientSignIn(u, `with a two-factor code (${result.how})`));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST { challenge } — email a new code (the earlier one stops working; up to 5 a sign-in).
+app.post('/api/auth/login/2fa/resend', twoFactorRateLimit, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const ch = await findChallenge(req.body && req.body.challenge);
+    if (!ch || ch.method !== 'email' || !['login', 'setup'].includes(ch.purpose)) return res.status(410).json({ error: 'This sign-in has expired. Start again.', restart: true });
+    const u = (await pool.query('SELECT * FROM users WHERE id=$1', [ch.user_id])).rows[0];
+    if (!u || u.status !== 'active') return res.status(410).json({ error: 'This sign-in has expired. Start again.', restart: true });
+    if (!(await sendTwoFactorCode(u, ch.id))) return res.status(429).json({ error: "We can't send another code right now. Start again in a few minutes." });
+    await logActivity(u.client_id, u.email, '2FA', 'Sign-in code emailed again');
+    res.json({ success: true, email_hint: maskEmail(u.email) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// --- The signed-in person's own settings (client accounts) ---
+function clientAccountOnly(req, res) {
+  if (req.user.role === 'client_admin' || req.user.role === 'client_user') return true;
+  res.status(403).json({ error: 'For client accounts' });
+  return false;
+}
+async function myTwoFactor(userId) {
+  return (await pool.query('SELECT * FROM users WHERE id=$1', [userId])).rows[0];
+}
+async function passwordOk(u, password) {
+  return typeof password === 'string' && password.length > 0 && bcrypt.compare(password, u.password_hash || '');
+}
+
+app.get('/api/me/2fa', authMiddleware, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    const required = await twoFactorRequired(u);
+    res.json({
+      method: u.twofa_method || null, set_at: u.twofa_set_at || null, required,
+      required_by: u.role === 'client_admin' ? 'client_admin' : required ? 'team' : null,
+      recovery_left: u.twofa_method === 'app' && Array.isArray(u.twofa_recovery) ? u.twofa_recovery.length : null,
+      email_hint: maskEmail(u.email),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Turn on, or switch to, emailed codes: a code is emailed; confirming it does the change.
+app.post('/api/me/2fa/email/start', authMiddleware, twoFactorRateLimit, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    const ch = await newChallenge(u, 'enrol-email', 'email');
+    if (!(await sendTwoFactorCode(u, ch.id))) return res.status(503).json({ error: "We couldn't email the code. Try again in a few minutes." });
+    res.json({ challenge: ch.token, email_hint: maskEmail(u.email) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/me/2fa/email/confirm', authMiddleware, twoFactorRateLimit, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const ch = await findChallenge(req.body && req.body.challenge);
+    if (!ch || ch.purpose !== 'enrol-email' || ch.user_id !== req.user.id) return res.status(410).json({ error: 'That code has expired. Start again.', restart: true });
+    const u = await myTwoFactor(req.user.id);
+    const result = await checkTwoFactorCode(ch, u, req.body.code);
+    if (!result.ok) return res.status(result.restart ? 410 : 401).json({ error: result.error, restart: !!result.restart });
+    await pool.query('UPDATE twofa_challenges SET used_at = NOW() WHERE id=$1', [ch.id]);
+    await pool.query("UPDATE users SET twofa_method='email', twofa_secret_enc=NULL, twofa_pending_enc=NULL, twofa_recovery=NULL, twofa_last_step=NULL, twofa_set_at=NOW() WHERE id=$1", [u.id]);
+    await logActivity(u.client_id, u.email, '2FA', u.twofa_method === 'app' ? 'Switched two-factor sign-in to emailed codes' : 'Two-factor sign-in turned on (emailed codes)');
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Authenticator app: a new secret (kept encrypted until confirmed), shown this once for the QR code.
+app.post('/api/me/2fa/app/start', authMiddleware, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    const secret = base32Encode(crypto.randomBytes(20));
+    await pool.query('UPDATE users SET twofa_pending_enc=$2 WHERE id=$1', [u.id, twoFactorEncrypt(secret)]);
+    const label = encodeURIComponent(`${TWOFA_ISSUER}:${u.email}`);
+    res.json({ secret: secret.replace(/(.{4})/g, '$1 ').trim(), uri: `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(TWOFA_ISSUER)}&algorithm=SHA1&digits=6&period=30` });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/me/2fa/app/confirm', authMiddleware, twoFactorRateLimit, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    const secret = twoFactorDecrypt(u.twofa_pending_enc);
+    if (!secret) return res.status(410).json({ error: 'Start the authenticator setup again.', restart: true });
+    const code = String((req.body && req.body.code) || '').replace(/\s+/g, '');
+    const step = /^\d{6}$/.test(code) ? totpStep(secret, code, null) : null;
+    if (step == null) { await logActivity(u.client_id, u.email, '2FA', 'Wrong code while setting up the authenticator app'); return res.status(401).json({ error: "That code isn't right. Check the time on your phone and try the newest code." }); }
+    const codes = newRecoveryCodes();
+    await pool.query("UPDATE users SET twofa_method='app', twofa_secret_enc=twofa_pending_enc, twofa_pending_enc=NULL, twofa_recovery=$2, twofa_last_step=$3, twofa_set_at=NOW() WHERE id=$1",
+      [u.id, JSON.stringify(codes.map(c => recoveryHash(u.id, c))), step]);
+    await logActivity(u.client_id, u.email, '2FA', u.twofa_method === 'email' ? 'Switched two-factor sign-in to the authenticator app' : 'Two-factor sign-in turned on (authenticator app)');
+    res.json({ success: true, recovery_codes: codes });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// New recovery codes (the old ones stop working). Needs the password.
+app.post('/api/me/2fa/recovery-codes', authMiddleware, twoFactorRateLimit, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    if (u.twofa_method !== 'app') return res.status(400).json({ error: 'Recovery codes are for the authenticator app' });
+    if (!(await passwordOk(u, req.body && req.body.password))) return res.status(401).json({ error: "That password isn't right" });
+    const codes = newRecoveryCodes();
+    await pool.query('UPDATE users SET twofa_recovery=$2 WHERE id=$1', [u.id, JSON.stringify(codes.map(c => recoveryHash(u.id, c)))]);
+    await logActivity(u.client_id, u.email, '2FA', 'New recovery codes made (the old ones stopped working)');
+    res.json({ recovery_codes: codes });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Turn it off: client users only, when their team doesn't require it. Needs the password.
+app.post('/api/me/2fa/disable', authMiddleware, twoFactorRateLimit, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    if (await twoFactorRequired(u)) return res.status(403).json({ error: u.role === 'client_admin' ? 'Client admins must use two-factor sign-in' : 'Your organisation requires two-factor sign-in' });
+    if (!(await passwordOk(u, req.body && req.body.password))) return res.status(401).json({ error: "That password isn't right" });
+    await pool.query('UPDATE users SET twofa_method=NULL, twofa_secret_enc=NULL, twofa_pending_enc=NULL, twofa_recovery=NULL, twofa_last_step=NULL, twofa_set_at=NULL, twofa_trust_epoch = twofa_trust_epoch + 1 WHERE id=$1', [u.id]);
+    await logActivity(u.client_id, u.email, '2FA', 'Two-factor sign-in turned off');
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Every trusted device asks for a code again.
+app.post('/api/me/2fa/forget-devices', authMiddleware, async (req, res) => {
+  if (!clientAccountOnly(req, res)) return;
+  try {
+    const u = await myTwoFactor(req.user.id);
+    await pool.query('UPDATE users SET twofa_trust_epoch = twofa_trust_epoch + 1 WHERE id=$1', [u.id]);
+    await logActivity(u.client_id, u.email, '2FA', 'Signed out of all trusted devices');
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// A client admin requires it for the whole team (client users).
+app.put('/api/my-team/require-2fa', authMiddleware, async (req, res) => {
+  if (req.user.role !== 'client_admin') return res.status(403).json({ error: 'Client admin only' });
+  if (typeof (req.body && req.body.on) !== 'boolean') return res.status(400).json({ error: 'on must be true or false' });
+  try {
+    await pool.query('UPDATE clients SET require_2fa_users=$2 WHERE id=$1', [req.user.client_id, req.body.on]);
+    await logActivity(req.user.client_id, req.user.email, '2FA', req.body.on ? 'Two-factor sign-in required for every user' : 'Two-factor sign-in no longer required for users (client admins still use it)');
+    res.json({ success: true, require_2fa_users: req.body.on });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// E-Tech admins (and Operations Center's Portal users): reset someone's two-factor sign-in. They
+// set it up again at their next sign-in if it's required, and trusted devices ask again.
+app.post('/api/users/:id/reset-2fa', authMiddleware, requireAdmin, async (req, res) => {
+  const id = parseReportId(req.params.id);
+  if (!id) return res.status(404).json({ error: 'User not found' });
+  try {
+    const u = (await pool.query('SELECT id, email, client_id, role FROM users WHERE id=$1', [id])).rows[0];
+    if (!u || (u.role !== 'client_admin' && u.role !== 'client_user')) return res.status(404).json({ error: 'User not found' });
+    await pool.query('UPDATE users SET twofa_method=NULL, twofa_secret_enc=NULL, twofa_pending_enc=NULL, twofa_recovery=NULL, twofa_last_step=NULL, twofa_set_at=NULL, twofa_trust_epoch = twofa_trust_epoch + 1 WHERE id=$1', [u.id]);
+    await pool.query('UPDATE twofa_challenges SET used_at = NOW() WHERE user_id=$1 AND used_at IS NULL', [u.id]);
+    await logActivity(u.client_id, req.user.username, '2FA', `Two-factor sign-in reset for ${u.email}`);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/auth/login', loginRateLimit, async (req, res) => {
   const { username, password } = req.body;
 
@@ -784,10 +1232,9 @@ app.post('/api/auth/login', loginRateLimit, async (req, res) => {
       if (u && u.status === 'active') {
         const match = await bcrypt.compare(password || '', u.password_hash);
         if (match) {
-          const token = jwt.sign({ id: u.id, role: u.role }, process.env.JWT_SECRET, { expiresIn: '42d' });
-          const clientName = await getClientNameById(u.client_id);
-          await logActivity(u.client_id, u.email, 'Login', `${u.role === 'client_admin' ? 'Client admin' : 'Client user'} logged in`);
-          return res.json({ token, onboarding_required: onboardingRequired(u), name_required: nameRequired(u), user: { id: u.id, username: u.email, email: u.email, first_name: u.first_name || '', last_name: u.last_name || '', name: personName(u), client_id: u.client_id, client_name: clientName, role: u.role, photo_url: null } });
+          // FEAT-013: a code next, when two-factor sign-in is on or required (not on a trusted device).
+          if (await startTwoFactor(req, res, u, 'login')) return;
+          return res.json(await clientSignIn(u));
         }
       }
     } catch (err) {
@@ -1806,6 +2253,8 @@ const EEST_PASSTHROUGH = [
   ['DELETE', /^\/users\/\d+$/],
   ['POST', /^\/users\/\d+\/send-password-reset$/],
   ['POST', /^\/users\/\d+\/reset-onboarding$/],
+  // FEAT-013: Operations Center's "Reset two-factor".
+  ['POST', /^\/users\/\d+\/reset-2fa$/],
   ['PUT', /^\/my-team\/\d+\/zones$/],
   ['PUT', /^\/my-team\/\d+\/name$/],
   ['DELETE', /^\/invites\/\d+$/],
@@ -4631,9 +5080,11 @@ app.post('/api/auth/invite/:token/accept', inviteRateLimit, async (req, res) => 
     await pool.query('UPDATE invites SET used_at=CURRENT_TIMESTAMP WHERE id=$1', [invite.id]);
     await logActivity(invite.client_id, named.first_name + ' ' + named.last_name, 'Account activated', `${invite.role === 'client_admin' ? 'Client admin' : 'Client user'} account activated from invite`);
 
+    const activated = await pool.query('SELECT * FROM users WHERE id=$1', [userId]);
+    // FEAT-013: a new client admin (or a user whose team requires it) sets up two-factor sign-in now.
+    if (await startTwoFactor(req, res, activated.rows[0], 'login')) return;
     const token = jwt.sign({ id: userId, role: invite.role }, process.env.JWT_SECRET, { expiresIn: '42d' });
     const clientName = await getClientNameById(invite.client_id);
-    const activated = await pool.query('SELECT * FROM users WHERE id=$1', [userId]);
     res.json({ token, onboarding_required: onboardingRequired(activated.rows[0]), name_required: false, user: { id: userId, username: invite.email, email: invite.email, first_name: named.first_name, last_name: named.last_name, name: named.first_name + ' ' + named.last_name, client_id: invite.client_id, client_name: clientName, role: invite.role, photo_url: null } });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4719,9 +5170,13 @@ app.post('/api/auth/reset-password/:token', passwordResetRateLimit, async (req, 
     // Whole seconds, because JWT iat is in seconds: the session issued below
     // is not older than this, so it stays signed in.
     const changedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
-    await pool.query('UPDATE users SET password_hash=$1, password_changed_at=$2 WHERE id=$3', [passwordHash, changedAt, reset.user_id]);
+    // FEAT-013: a new password also ends every trusted device.
+    await pool.query('UPDATE users SET password_hash=$1, password_changed_at=$2, twofa_trust_epoch = COALESCE(twofa_trust_epoch, 0) + 1 WHERE id=$3', [passwordHash, changedAt, reset.user_id]);
     await pool.query('DELETE FROM password_resets WHERE user_id=$1 AND used_at IS NULL', [reset.user_id]);
     await logActivity(reset.client_id, reset.email, 'Password reset', 'Password changed with a reset link');
+    // FEAT-013: a reset never skips two-factor sign-in.
+    const resetUser = (await pool.query('SELECT * FROM users WHERE id=$1', [reset.user_id])).rows[0];
+    if (resetUser && await startTwoFactor(req, res, resetUser, 'login')) return;
 
     const token = jwt.sign({ id: reset.user_id, role: reset.role }, process.env.JWT_SECRET, { expiresIn: '42d' });
     const clientName = await getClientNameById(reset.client_id);
@@ -4753,7 +5208,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
   const onlyClient = /^\d+$/.test(String(req.query.client_id || '')) ? Number(req.query.client_id) : null;
   try {
     const users = await pool.query(
-      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.onboarded_at,u.client_id,c.name AS client_name,
+      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.onboarded_at,u.client_id,c.name AS client_name,u.twofa_method,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
        FROM users u
        JOIN clients c ON c.id = u.client_id
@@ -4861,7 +5316,7 @@ app.get('/api/my-team', authMiddleware, async (req, res) => {
   if (!dbConnected) return res.json({ users: [], invites: [] });
   try {
     const users = await pool.query(
-      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.email_prefs,
+      `SELECT u.id,u.email,u.first_name,u.last_name,u.role,u.status,u.created_at,u.email_prefs,u.twofa_method,
               COALESCE(array_agg(z.name) FILTER (WHERE z.name IS NOT NULL), '{}') AS zones
        FROM users u
        LEFT JOIN user_zone_access uza ON uza.user_id = u.id
@@ -4879,7 +5334,9 @@ app.get('/api/my-team', authMiddleware, async (req, res) => {
        WHERE i.client_id=$1 AND i.used_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP GROUP BY i.id ORDER BY i.email`,
       [req.user.client_id]
     );
-    res.json({ users: users.rows, invites: invites.rows });
+    // FEAT-013: whether two-factor sign-in is required for every user.
+    const req2fa = (await pool.query('SELECT require_2fa_users FROM clients WHERE id=$1', [req.user.client_id])).rows[0];
+    res.json({ users: users.rows, invites: invites.rows, require_2fa_users: !!(req2fa && req2fa.require_2fa_users) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
