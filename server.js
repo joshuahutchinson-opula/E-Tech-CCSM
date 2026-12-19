@@ -11,6 +11,7 @@ const cron = require('node-cron');
 const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const rateLimit = require('express-rate-limit');
+const { AsyncLocalStorage } = require('async_hooks');
 require('dotenv').config();
 
 const app = express();
@@ -199,6 +200,11 @@ pool.connect((err, client, release) => {
     runSchema(SERVICE_DUE_SCHEMA)
       .then(() => console.log('✅ Next service due columns ready'))
       .catch(e => console.error('❌ Could not add next service due columns:', e.message));
+    // FEAT-014: the client admin's Activity page (also in migrations/030).
+    runSchema(ACTIVITY_SCHEMA)
+      .then(() => classifyOldActivity())
+      .then(() => console.log('✅ Activity log columns ready'))
+      .catch(e => console.error('❌ Could not set up the activity log columns:', e.message));
     // FEAT-013: two-factor sign-in for client accounts (also in migrations/029).
     runSchema(TWO_FACTOR_SCHEMA)
       .then(() => console.log('✅ Two-factor sign-in columns ready'))
@@ -259,6 +265,8 @@ pool.connect((err, client, release) => {
 // ============================================================
 
 app.use(cors());
+// FEAT-014: the request behind each activity entry (device and masked IP).
+app.use((req, res, next) => activityContext.run({ req }, next));
 app.use(express.json({ limit: '50mb' }));
 // EEST's key-checked aliases of existing routes (see EEST LINK below).
 app.use(eestPassthrough);
@@ -296,15 +304,123 @@ async function getClientNameById(clientId) {
   }
 }
 
-async function logActivity(clientId, username, action, detail) {
+// FEAT-014: each entry also records who acted (a client account, E-Tech or CAMS itself), a type
+// for the client admin's Activity page, whether that page shows it, and where it came from: the
+// browser and device, and the IP with its last two parts hidden (the full IP is never stored).
+// The request comes from activityContext, so every existing logActivity call gets these too.
+const ACTIVITY_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS activity_log (
+    id SERIAL PRIMARY KEY,
+    client_id INTEGER REFERENCES clients(id) ON DELETE CASCADE,
+    username VARCHAR(100),
+    action VARCHAR(50),
+    detail TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS user_id INTEGER`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS actor_kind TEXT`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS category TEXT`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS client_visible BOOLEAN`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS ip_masked TEXT`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS device TEXT`,
+  `CREATE INDEX IF NOT EXISTS activity_log_client_created_idx ON activity_log (client_id, created_at DESC)`,
+];
+const activityContext = new AsyncLocalStorage();
+
+// 190.80.12.34 → 190.80.x.x; IPv6 keeps its first two groups.
+function maskIp(ip) {
+  let s = String(ip || '').trim();
+  if (!s) return null;
+  if (s.startsWith('::ffff:')) s = s.slice(7);
+  const v4 = s.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (v4) return `${v4[1]}.${v4[2]}.x.x`;
+  if (s.includes(':')) { const g = s.split(':').filter(Boolean); return g.length >= 2 ? `${g[0]}:${g[1]}:x:x` : null; }
+  return null;
+}
+// "Chrome on Windows", "Safari on iPhone"… from the browser's user agent. Only this summary is kept.
+function deviceOf(ua) {
+  ua = String(ua || '');
+  if (!ua) return null;
+  const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox'
+    : /Chrome\/|CriOS\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : /node|undici|curl|axios|python/i.test(ua) ? 'App' : 'Browser';
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows'
+    : /Mac OS X|Macintosh/.test(ua) ? 'Mac' : /CrOS/.test(ua) ? 'Chromebook' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
+// The Activity page's types: signin, team, requests, projects, downloads (else other).
+function activityCategory(action, detail) {
+  const d = String(detail || '');
+  if (/^(Sent a password reset link to|Two-factor sign-in reset for|Walkthrough reset for)/.test(d)) return 'team';
+  if (['Login', 'Login failed', 'Locked out', '2FA', 'Password reset', 'Account activated'].includes(action)) return 'signin';
+  if (action === 'Invited') return 'team';
+  if (/^(Removed |Revoked invite for |Site access updated for |Name for )/.test(d) || (action === 'Updated' && /^\S+@\S+ (disabled|re-enabled)$/.test(d))) return 'team';
+  if (action === 'Download') return 'downloads';
+  if (action === 'Message' || /^SR /.test(d) || /^(Maintenance visit at |Renewal quote requested)/.test(d)) return 'requests';
+  if (/^(Change order |Marked arranged: |Asked E-Tech about: |Site access for the installation )/.test(d)) return 'projects';
+  return 'other';
+}
+
+// Client accounts by email or name (some entries are logged by name), cached for a minute.
+let clientPeopleCache = { at: 0, byKey: new Map() };
+async function clientPeople() {
+  if (Date.now() - clientPeopleCache.at < 60000) return clientPeopleCache.byKey;
+  const rows = (await pool.query("SELECT id, email, first_name, last_name, client_id FROM users WHERE role IN ('client_admin','client_user')")).rows;
+  const byKey = new Map();
+  for (const u of rows) {
+    byKey.set(String(u.email).toLowerCase(), u);
+    const name = `${u.first_name || ''} ${u.last_name || ''}`.trim().toLowerCase();
+    if (name && !byKey.has(name)) byKey.set(name, u);
+  }
+  clientPeopleCache = { at: Date.now(), byKey };
+  return byKey;
+}
+async function clientPersonFor(clientId, username) {
+  const u = (await clientPeople()).get(String(username || '').trim().toLowerCase());
+  return u && Number(u.client_id) === Number(clientId) ? u : null;
+}
+
+// opts: { category, visible, actor: 'client' | 'etech' | 'system' } override what's worked out.
+async function logActivity(clientId, username, action, detail, opts = {}) {
   if (!dbConnected) return;
   try {
+    const ctx = activityContext.getStore();
+    const req = ctx && ctx.req;
+    const user = req && req.user;
+    clientId = clientId || 1;
+    let actor = opts.actor || null, userId = null;
+    if (user && (user.role === 'client_admin' || user.role === 'client_user')) { actor = actor || 'client'; userId = user.id; }
+    else if (user) actor = actor || 'etech';
+    if (!actor || (actor === 'client' && !userId)) {
+      const p = await clientPersonFor(clientId, username);
+      if (p) { actor = 'client'; userId = p.id; }
+      else actor = actor || (['CAMS', 'Operations Center', 'system'].includes(username) ? 'system' : 'etech');
+    }
+    const category = opts.category || activityCategory(action, detail);
+    const visible = opts.visible != null ? !!opts.visible : actor === 'client' || (actor === 'etech' && category === 'team');
+    const viaOps = !!(req && req.eestIntegration);
     await pool.query(
-      'INSERT INTO activity_log (client_id, username, action, detail) VALUES ($1, $2, $3, $4)',
-      [clientId || 1, username || 'system', action, detail]
+      'INSERT INTO activity_log (client_id, username, action, detail, user_id, actor_kind, category, client_visible, ip_masked, device) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+      [clientId, username || 'system', action, detail, userId, actor, category, visible,
+       req && !viaOps ? maskIp(req.ip) : null, req ? (viaOps ? 'Operations Center' : deviceOf(req.get('user-agent'))) : null]
     );
   } catch (err) {
     console.error('Failed to log activity:', err.message);
+  }
+}
+
+// Entries from before FEAT-014: worked out once from who logged them (no device or IP).
+async function classifyOldActivity() {
+  for (let round = 0; round < 500; round++) {
+    const rows = (await pool.query('SELECT id, client_id, username, action, detail FROM activity_log WHERE category IS NULL ORDER BY id LIMIT 1000')).rows;
+    if (!rows.length) return;
+    for (const r of rows) {
+      const p = await clientPersonFor(r.client_id, r.username);
+      const actor = p ? 'client' : ['CAMS', 'Operations Center', 'system'].includes(r.username) ? 'system' : 'etech';
+      const category = activityCategory(r.action, r.detail);
+      await pool.query('UPDATE activity_log SET category=$2, actor_kind=$3, user_id=$4, client_visible=$5 WHERE id=$1',
+        [r.id, category, actor, p ? p.id : null, actor === 'client' || (actor === 'etech' && category === 'team')]);
+    }
   }
 }
 
@@ -731,8 +847,22 @@ const loginRateLimit = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many login attempts. Try again in a few minutes.' }
+  message: { error: 'Too many login attempts. Try again in a few minutes.' },
+  // FEAT-014: a client account that's locked out is logged (once per 15 minutes).
+  handler: (req, res, next, options) => { noteLockout(req).catch(() => {}); res.status(options.statusCode).json(options.message); }
 });
+const lockoutLogged = new Map();
+async function noteLockout(req) {
+  const email = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  if (!email.includes('@') || !dbConnected) return;
+  const now = Date.now();
+  for (const [k, t] of lockoutLogged) if (now - t > 15 * 60 * 1000) lockoutLogged.delete(k);
+  if (lockoutLogged.has(email)) return;
+  const u = (await pool.query("SELECT id, email, client_id FROM users WHERE email=$1 AND role IN ('client_admin','client_user')", [email])).rows[0];
+  if (!u) return;
+  lockoutLogged.set(email, now);
+  await logActivity(u.client_id, u.email, 'Locked out', 'Too many sign-in attempts: signing in is paused for 15 minutes', { actor: 'client' });
+}
 
 // FEAT-013: two-factor steps and settings have their own allowance, so the code step doesn't use up
 // the password sign-in's. Each sign-in attempt also allows only 5 wrong codes.
@@ -1019,6 +1149,7 @@ async function checkTwoFactorCode(ch, u, rawCode) {
   await logActivity(u.client_id, u.email, '2FA', 'Wrong two-factor code entered');
   if (left <= 0) {
     await pool.query('UPDATE twofa_challenges SET used_at = NOW() WHERE id=$1', [ch.id]);
+    await logActivity(u.client_id, u.email, 'Locked out', 'Too many wrong two-factor codes: that sign-in was stopped');
     return { error: 'Too many wrong codes. Start again.', restart: true };
   }
   return { error: `That code isn't right${ch.method === 'email' ? ' or has expired' : ''}. ${left} ${left === 1 ? 'try' : 'tries'} left.` };
@@ -1236,6 +1367,10 @@ app.post('/api/auth/login', loginRateLimit, async (req, res) => {
           if (await startTwoFactor(req, res, u, 'login')) return;
           return res.json(await clientSignIn(u));
         }
+      }
+      // FEAT-014: failed sign-ins to a client account (the password itself is never logged).
+      if (u && (u.role === 'client_admin' || u.role === 'client_user')) {
+        await logActivity(u.client_id, u.email, 'Login failed', u.status === 'active' ? 'Sign-in failed: wrong password' : 'Sign-in failed: the account is disabled', { actor: 'client' });
       }
     } catch (err) {
       console.error('Client account login lookup failed:', err.message);
@@ -2096,6 +2231,8 @@ function exportRoutes(template) {
       for (const [t, l] of exportLinks) if (l.expires <= now) exportLinks.delete(t);
       const token = crypto.randomBytes(24).toString('hex');
       exportLinks.set(token, { type: req.params.type, template, filename: built.filename, csv: built.csv, expires: now + EXPORT_LINK_TTL_MS });
+      // FEAT-014: a client account's exports.
+      if (!template && isClientAccount(req)) await logActivity(req.user.client_id, req.user.email, 'Download', `Exported ${built.rows} row${built.rows === 1 ? '' : 's'} as CSV (${built.filename})`);
       res.json({ url: path.replace(':type', req.params.type) + '?dl=' + token, rows: built.rows, filename: built.filename });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
@@ -3084,6 +3221,11 @@ async function portalEestClient(req) {
 }
 // While the client's demo switch is on, EEST includes its demo projects.
 const portalDemoQuery = c => (c.portal_demo ? '?demo=1' : '');
+// FEAT-014: whether :id is a demo project (as the change order decision checks).
+async function isDemoPortalProject(req, c) {
+  if (!c.portal_demo) return false;
+  return ((await portalProjects(req)).projects || []).some(p => p.id === req.params.id && p.isDemo);
+}
 const portalCacheKey = c => c.eest_client_id + (c.portal_demo ? '|demo' : '');
 function clearPortalCache(eestClientId) {
   portalProjectCache.delete(eestClientId);
@@ -3326,6 +3468,8 @@ app.get('/api/client-portal/projects/:id/handover/:kind', authMiddleware, async 
     const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/handover/${req.params.kind}${portalDemoQuery(c)}`);
     if (!handoverAllowed(req, d, await loadZoneAccess(req))) return res.status(403).json({ error: 'The handover pack covers sites you don\'t have access to. Ask your organisation\'s CAMS admin for it.' });
     const url = d.url && String(d.url).startsWith('/') ? eestBase() + d.url : d.url;
+    // FEAT-014 (nothing is logged for a demo project).
+    if (!(await isDemoPortalProject(req, c))) await logActivity(req.user.client_id, req.user.email, 'Download', `Downloaded the handover pack (${req.params.kind === 'pdf' ? 'PDF' : 'photos & documents ZIP'})${d.filename ? ': ' + String(d.filename).slice(0, 200) : ''}`);
     res.json({ url, filename: d.filename });
   } catch (err) { portalEestError(res, err); }
 });
@@ -3339,6 +3483,8 @@ app.get('/api/client-portal/projects/:id/documents/:docId', authMiddleware, asyn
     if (!c) return;
     const d = await callEest('GET', `/client/${encodeURIComponent(c.eest_client_id)}/projects/${encodeURIComponent(req.params.id)}/documents/${encodeURIComponent(req.params.docId)}${portalDemoQuery(c)}`);
     const url = d.url && String(d.url).startsWith('/') ? eestBase() + d.url : d.url;
+    // FEAT-014 (nothing is logged for a demo project).
+    if (!(await isDemoPortalProject(req, c))) await logActivity(req.user.client_id, req.user.email, 'Download', `Downloaded the project document ${String(d.filename || 'file').slice(0, 200)}`);
     res.json({ url, filename: d.filename });
   } catch (err) { portalEestError(res, err); }
 });
@@ -5448,13 +5594,63 @@ app.get('/api/activity-log', authMiddleware, async (req, res) => {
     const limit = parseInt(req.query.limit) || 100;
     const clientId = req.user.role === 'admin' ? null : req.user.client_id;
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    // FEAT-014: the new kinds of entry (sign-in failures, two-factor, downloads) are for the
+    // Activity page only, so this feed shows client logins what it always has.
     const query = clientId ? 
-      `SELECT ${ACTIVITY_COLS} FROM activity_log a WHERE a.client_id=$1 AND a.created_at >= $2 ORDER BY a.created_at DESC LIMIT $3` :
+      `SELECT ${ACTIVITY_COLS} FROM activity_log a WHERE a.client_id=$1 AND a.created_at >= $2 AND a.action NOT IN ('2FA', 'Login failed', 'Locked out', 'Download') ORDER BY a.created_at DESC LIMIT $3` :
       `SELECT ${ACTIVITY_COLS} FROM activity_log a WHERE a.created_at >= $1 ORDER BY a.created_at DESC LIMIT $2`;
     const params = clientId ? [clientId, twentyFourHoursAgo, limit] : [twentyFourHoursAgo, limit];
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) { res.json([]); }
+});
+
+// FEAT-014: the client admin's Activity page. Their own client's entries only, and only those
+// made by their team (or E-Tech's changes to their team), from the last 12 months: never staff-only
+// entries. ?type=signin|team|requests|projects|downloads|other &person=<user id>|etech &from &to
+// (YYYY-MM-DD, Jamaica) &q=<search> &before=<id> (older page) &format=csv.
+const ACTIVITY_TYPES = { signin: 'Sign-ins', team: 'Team', requests: 'Requests', projects: 'Projects', downloads: 'Downloads', other: 'Other' };
+const ACTIVITY_PAGE = 200;
+const ACTIVITY_WHO = `CASE WHEN a.actor_kind = 'client' THEN COALESCE(NULLIF(TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')), ''), u.email, a.username)
+  WHEN a.username LIKE '%(via Operations Center)' THEN 'E-Tech via Operations Center' ELSE 'E-Tech' END`;
+const dayParam = v => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) ? v : null);
+app.get('/api/activity', authMiddleware, async (req, res) => {
+  if (!req.user || req.user.role !== 'client_admin') return res.status(403).json({ error: 'For client admins' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const q = req.query, params = [req.user.client_id], where = ['a.client_id = $1', 'a.client_visible IS TRUE', "a.created_at >= NOW() - INTERVAL '12 months'"];
+    const tz = d => `((($${d}::date)::timestamp AT TIME ZONE 'America/Jamaica') AT TIME ZONE current_setting('TimeZone'))`;
+    if (ACTIVITY_TYPES[q.type]) { params.push(q.type); where.push(`a.category = $${params.length}`); }
+    if (q.person === 'etech') where.push("a.actor_kind = 'etech'");
+    else if (/^\d+$/.test(String(q.person || ''))) { params.push(Number(q.person)); where.push(`a.user_id = $${params.length} AND a.actor_kind = 'client'`); }
+    if (dayParam(q.from)) { params.push(q.from); where.push(`a.created_at >= ${tz(params.length)}`); }
+    if (dayParam(q.to)) { params.push(q.to); where.push(`a.created_at < ${tz(params.length)} + INTERVAL '1 day'`); }
+    if (typeof q.q === 'string' && q.q.trim()) {
+      params.push('%' + q.q.trim().slice(0, 100).replace(/[\\%_]/g, m => '\\' + m) + '%');
+      where.push(`(a.detail ILIKE $${params.length} OR a.action ILIKE $${params.length} OR ${ACTIVITY_WHO} ILIKE $${params.length})`);
+    }
+    const csv = q.format === 'csv';
+    if (!csv && /^\d+$/.test(String(q.before || ''))) { params.push(Number(q.before)); where.push(`a.id < $${params.length}`); }
+    const rows = (await pool.query(
+      `SELECT a.id, a.created_at, a.action, a.detail, a.category, a.actor_kind, a.device, a.ip_masked, ${ACTIVITY_WHO} AS who
+       FROM activity_log a LEFT JOIN users u ON u.id = a.user_id AND u.client_id = a.client_id
+       WHERE ${where.join(' AND ')} ORDER BY a.created_at DESC, a.id DESC LIMIT ${csv ? 50000 : ACTIVITY_PAGE + 1}`, params)).rows;
+    // Where E-Tech staff were (device, IP) is theirs, not the client's: only "Operations Center" shows.
+    const out = rows.slice(0, csv ? rows.length : ACTIVITY_PAGE).map(r => ({
+      id: r.id, at: r.created_at, who: r.who, type: ACTIVITY_TYPES[r.category] || 'Other', what: r.detail || r.action,
+      device: r.actor_kind === 'client' || r.device === 'Operations Center' ? r.device || null : null, ip: r.actor_kind === 'client' ? r.ip_masked || null : null,
+    }));
+    if (csv) {
+      const when = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+      await logActivity(req.user.client_id, req.user.email, 'Download', `Exported the activity log as CSV (${out.length} entr${out.length === 1 ? 'y' : 'ies'})`);
+      return sendCsv(res, `cams-activity-${new Date().toISOString().slice(0, 10)}.csv`,
+        csvFile([['When (Jamaica)', 'Who', 'Type', 'What', 'Device', 'IP (masked)']].concat(out.map(r => [when.format(new Date(r.at)), r.who, r.type, r.what, r.device || '', r.ip || '']))));
+    }
+    const people = (await pool.query(
+      `SELECT id, COALESCE(NULLIF(TRIM(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'')), ''), email) AS name FROM users
+       WHERE client_id = $1 AND role IN ('client_admin','client_user') ORDER BY 2`, [req.user.client_id])).rows;
+    res.json({ rows: out, more: rows.length > ACTIVITY_PAGE, people, types: ACTIVITY_TYPES });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/activity-log', authMiddleware, async (req, res) => {
@@ -7717,6 +7913,8 @@ app.get('/api/my-reports/:id', authMiddleware, async (req, res) => {
   try {
     const result = await pool.query(MY_REPORTS_SQL.replace('%s', ', r.html') + ' AND r.id = $2', [req.user.client_id, id]);
     if (!result.rows[0]) return res.status(404).json({ error: 'Report not found' });
+    // FEAT-014
+    await logActivity(req.user.client_id, req.user.email, 'Download', `Opened the report "${String(result.rows[0].subject || 'Monthly report').slice(0, 200)}"`);
     res.json(result.rows[0]);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
