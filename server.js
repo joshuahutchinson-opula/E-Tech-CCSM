@@ -291,6 +291,19 @@ app.use((req, res, next) => {
 // the app. Each lives under a versioned folder, so they can be cached for a year:
 // an upgrade gets a new path.
 app.use('/vendor', express.static(path.join(__dirname, 'vendor'), { maxAge: '365d', immutable: true, fallthrough: false }));
+// The mobile app's own address (mobile.e-techsystemsja.com): any host that
+// starts with "mobile." serves field-app.html for every page, never the
+// dashboard, with the manifest starting at "/". /api and files work as usual.
+const isMobileHost = req => String(req.hostname || '').toLowerCase().startsWith('mobile.');
+app.use((req, res, next) => {
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path.startsWith('/api/') || !isMobileHost(req)) return next();
+  if (req.path === '/field-manifest.json' || req.path === '/manifest.json') {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'field-manifest.json'), 'utf8'));
+    return res.type('application/manifest+json').send({ ...manifest, id: '/', start_url: '/' });
+  }
+  if (path.extname(req.path) && !req.path.endsWith('.html')) return next();
+  res.sendFile(path.join(__dirname, 'field-app.html'));
+});
 app.use(express.static(__dirname));
 
 // ============================================================
@@ -1555,10 +1568,10 @@ app.get('/api/dashboard/stats', authMiddleware, async (req, res) => {
 // Assets whose next_service_due has passed or falls within the next 14 days,
 // scoped like the dashboard stats: admin sees every client, other roles only
 // their client_id, and a client_user only their zones. Overdue (earliest) first.
-async function serviceDueRows(req) {
+async function serviceDueRows(req, days = 14) {
   const all = req.user.role === 'admin';
   const union = SERVICE_DUE_TABLES.map(t => `SELECT '${t}' AS type, id, name::text AS name, zone::text AS zone, client_id, next_service_due FROM ${t}
-    WHERE next_service_due IS NOT NULL AND next_service_due <= CURRENT_DATE + 14${all ? '' : ' AND client_id = $1'}`).join('\n    UNION ALL ');
+    WHERE next_service_due IS NOT NULL AND next_service_due <= CURRENT_DATE + ${Number(days)}${all ? '' : ' AND client_id = $1'}`).join('\n    UNION ALL ');
   const result = await pool.query(`SELECT s.type, s.id, s.name, s.zone, c.name AS client, s.next_service_due,
     s.next_service_due < CURRENT_DATE AS overdue
     FROM (${union}) s LEFT JOIN clients c ON c.id = s.client_id
@@ -1574,6 +1587,50 @@ app.get('/api/dashboard/service-due', authMiddleware, async (req, res) => {
     console.error('Service due list error:', err);
     res.json([]);
   }
+});
+
+// ============================================================
+// MOBILE APP (field-app.html), E-Tech staff only
+// ============================================================
+
+// GET /api/mobile/home — the Home figures. Open requests counts the way the
+// dashboard does, Service due uses the dashboard's rows over 30 days instead of
+// 14 (overdue included), and Warranties ending is the Reports page's list
+// (the next 60 days). service_due_soon groups those devices by client and site.
+const MOBILE_SERVICE_DUE_DAYS = 30;
+app.get('/api/mobile/home', authMiddleware, async (req, res) => {
+  if (!isCamsStaff(req)) return res.status(403).json({ error: 'E-Tech staff only' });
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  try {
+    const [srs, due, expiry] = await Promise.all([
+      pool.query("SELECT COUNT(*)::int AS n FROM service_requests WHERE status != 'Resolved' AND NOT is_demo"),
+      serviceDueRows({ user: { role: 'admin' } }, MOBILE_SERVICE_DUE_DAYS),
+      loadExpiryItems(jamaicaToday())
+    ]);
+    const groups = new Map();
+    for (const r of due) {   // earliest first
+      const key = JSON.stringify([r.client, r.zone]);
+      if (!groups.has(key)) groups.set(key, { client: r.client || '', site: r.zone || '', count: 0, due: r.next_service_due });
+      groups.get(key).count++;
+    }
+    res.json({
+      open_requests: srs.rows[0].n,
+      service_due: due.length,
+      warranties_ending: expiry.items.filter(i => i.days_left >= 0 && i.days_left <= EXPIRY_WINDOW_DAYS).length,
+      service_due_soon: [...groups.values()]
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/mobile/device-sources — serial, firmware and installed date that
+// came with each device from Operations Center, for the device details.
+app.get('/api/mobile/device-sources', authMiddleware, async (req, res) => {
+  if (!isCamsStaff(req)) return res.status(403).json({ error: 'E-Tech staff only' });
+  if (!dbConnected) return res.json([]);
+  try {
+    const rows = (await pool.query('SELECT asset_table AS type, asset_id AS id, serial, firmware, installed_on FROM eest_asset_sources')).rows;
+    res.json(rows.map(r => ({ ...r, installed_on: exportDate(r.installed_on) || null })));
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ============================================================
@@ -3941,7 +3998,7 @@ app.get('/api/eest-source/:type/:id', authMiddleware, async (req, res) => {
 // ============================================================
 // INSTALLATION (field app ↔ EEST)
 // ============================================================
-// The field app's Installation tab. Each route forwards to EEST's CAMS
+// The mobile app's Install tab, My Tasks, My stock and Device Library. Each route forwards to EEST's CAMS
 // integration API (contract: "CAMS integration" in the EEST README) with the
 // shared X-Integration-Key and the signed-in tech's email. The key stays on
 // this server; the phone only ever talks to CAMS.
@@ -3974,6 +4031,10 @@ function requireInstallationAccess(req, res, next) {
 function withEestPhotoLinks(device) {
   if (device && Array.isArray(device.photos)) {
     device.photos = device.photos.map(p => (typeof p === 'string' && p.startsWith('/') ? eestOrigin() + p : p));
+  }
+  // A task's attachments.
+  if (device && Array.isArray(device.attachments)) {
+    device.attachments.forEach(a => { if (typeof a.url === 'string' && a.url.startsWith('/')) a.url = eestOrigin() + a.url; });
   }
   return device;
 }
@@ -4020,16 +4081,59 @@ app.patch('/api/installation/devices/:id', authMiddleware, requireInstallationAc
   forwardToEest(req, res, 'PATCH', '/devices/' + encodeURIComponent(req.params.id), req.body || {});
 });
 
-app.post('/api/installation/devices/:id/photos', authMiddleware, requireInstallationAccess, (req, res) => {
+// One photo (field "file") on to EEST, in the field EEST expects.
+function forwardPhotoToEest(req, res, eestPath, field) {
   installPhotoUpload.single('file')(req, res, (err) => {
     if (err) {
       const tooBig = err.code === 'LIMIT_FILE_SIZE';
       return res.status(tooBig ? 413 : 400).json({ error: tooBig ? 'Photos can be up to 50 MB' : err.message });
     }
+    if (req.file && !String(req.file.mimetype).startsWith('image/')) return res.status(400).json({ error: 'Only images can be uploaded' });
     const form = new FormData();
-    if (req.file) form.append('file', new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname || 'photo.jpg');
-    forwardToEest(req, res, 'POST', '/devices/' + encodeURIComponent(req.params.id) + '/photos', form);
+    if (req.file) form.append(field, new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname || 'photo.jpg');
+    forwardToEest(req, res, 'POST', eestPath, form);
   });
+}
+
+app.post('/api/installation/devices/:id/photos', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardPhotoToEest(req, res, '/devices/' + encodeURIComponent(req.params.id) + '/photos', 'file');
+});
+
+// How many installed devices each job has to send to CAMS, and sending a job's.
+app.get('/api/installation/send-to-cams', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'GET', '/send-to-cams');
+});
+app.post('/api/installation/send-to-cams', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'POST', '/send-to-cams', { projectId: req.body && req.body.projectId });
+});
+
+// ---- My Tasks: Operations Center tasks ----
+const eestTaskPath = req => '/tasks/' + encodeURIComponent(req.params.id);
+app.get('/api/ops/tasks', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'GET', '/tasks');
+});
+app.get('/api/ops/tasks/:id', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'GET', eestTaskPath(req));
+});
+app.patch('/api/ops/tasks/:id', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'PATCH', eestTaskPath(req), req.body || {});
+});
+app.patch('/api/ops/tasks/:id/checklist/:itemId', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'PATCH', eestTaskPath(req) + '/checklist/' + encodeURIComponent(req.params.itemId), req.body || {});
+});
+app.post('/api/ops/tasks/:id/comments', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'POST', eestTaskPath(req) + '/comments', req.body || {});
+});
+app.post('/api/ops/tasks/:id/photos', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardPhotoToEest(req, res, eestTaskPath(req) + '/photos', 'files');
+});
+
+// ---- My stock and the Device Library (read-only) ----
+app.get('/api/ops/stock', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'GET', '/stock');
+});
+app.get('/api/ops/device-library', authMiddleware, requireInstallationAccess, (req, res) => {
+  forwardToEest(req, res, 'GET', '/device-library');
 });
 
 // ============================================================
@@ -8018,7 +8122,17 @@ app.get('/api/my-reports/:id', authMiddleware, async (req, res) => {
 // ============================================================
 
 app.get('/', (req, res) => { res.sendFile(path.join(__dirname, 'index.html')); });
-app.get('/mobile', (req, res) => { res.sendFile(path.join(__dirname, 'field-app.html')); });
+// Once mobile.e-techsystemsja.com is live, set MOBILE_APP_URL to it and /mobile
+// goes there. The page moves the phone on rather than a plain redirect, because
+// changes saved offline belong to this address: a phone that still has some
+// opens the app here (?stay) until they've synced.
+app.get('/mobile', (req, res) => {
+  const target = String(process.env.MOBILE_APP_URL || '').trim().replace(/\/+$/, '');
+  if (!/^https:\/\/[a-z0-9.-]+$/i.test(target) || req.query.stay !== undefined || req.query.code) return res.sendFile(path.join(__dirname, 'field-app.html'));
+  res.set('Cache-Control', 'no-store').type('html').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CAMS Field has moved</title></head>
+<body><p>CAMS Field has moved to <a href="${target}/">${target}</a>.</p>
+<script>var n=0;try{n=JSON.parse(localStorage.getItem('fieldapp_sync_queue')||'[]').length;}catch(e){}location.replace(n&&localStorage.getItem('token')?'/mobile?stay=1':'${target}/');</script></body></html>`);
+});
 app.get('*', (req, res) => { res.sendFile(path.join(__dirname, 'index.html')); });
 
 // ============================================================

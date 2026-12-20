@@ -1,7 +1,7 @@
 {
   "name": "CAMS Field — E-Tech Systems",
   "short_name": "CAMS",
-  "description": "E-Tech Systems — Field technician app for tickets, device lookup, and on-site work.",
+  "description": "E-Tech Systems — Field app for staff: tasks, service requests, installs and device lookup.",
   "id": "/mobile",
   "start_url": "/mobile",
   "display": "standalone",

@@ -1,9 +1,11 @@
-// Shared by the dashboard (index.html) and the field app (/mobile).
+// Shared by the dashboard (index.html) and the field app (/mobile, and "/" on
+// the app's own mobile. address, which serves nothing else).
 // Network-first for same-origin pages and assets, so a deploy shows up on
 // the next load; the cached copy is only used when the network fails.
 // /api/ calls and cross-origin requests are never intercepted.
-const CACHE_NAME = 'cams-v3';
-const ASSETS = [
+const CACHE_NAME = 'cams-v4';
+const MOBILE_HOST = self.location.hostname.indexOf('mobile.') === 0;
+const SHARED = [
   '/',
   '/index.html',
   '/mobile',
@@ -13,12 +15,15 @@ const ASSETS = [
   '/logo-light.png',
   '/favicon.png',
   '/192.png',
-  '/particles.js',
+  '/512.png',
   '/vendor/tabler-icons-2.47.0/tabler-icons.min.css',
   '/vendor/tabler-icons-2.47.0/fonts/tabler-icons.woff2',
   '/vendor/tabler-icons-2.47.0/fonts/tabler-icons.woff',
   '/vendor/dompurify-3.0.6/purify.min.js'
 ];
+const ASSETS = MOBILE_HOST
+  ? SHARED.filter((a) => a !== '/index.html' && a !== '/mobile')
+  : SHARED.concat('/particles.js');
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -54,7 +59,7 @@ self.addEventListener('fetch', (event) => {
       })
       .catch(() => caches.match(request, { ignoreSearch: url.pathname.startsWith('/vendor/') })
         .then((cached) => cached || (request.mode === 'navigate'
-          ? caches.match(url.pathname.startsWith('/mobile') ? '/mobile' : '/')
+          ? caches.match(!MOBILE_HOST && url.pathname.startsWith('/mobile') ? '/mobile' : '/')
           : undefined))
         .then((cached) => cached || Response.error()))
   );
