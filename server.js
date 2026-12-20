@@ -2581,6 +2581,24 @@ async function addAssetSiteZones(clientId) {
   }
 }
 
+// INT-26 (read-only): the client's assets with their site, for Operations Center's client Sites.
+// Each asset's site is its zone text matched to the zones table (zone_id null when it has none).
+app.get('/api/integrations/eest/site-assets', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const clientId = Number(req.query.client_id);
+  if (!Number.isInteger(clientId) || clientId <= 0) return res.status(400).json({ error: 'client_id required' });
+  try {
+    const zones = (await pool.query('SELECT id, name FROM zones WHERE client_id=$1', [clientId])).rows;
+    const zoneId = new Map(zones.map(z => [z.name.trim().toLowerCase(), z.id]));
+    const out = [];
+    for (const t of ASSET_SITE_TABLES) {
+      const rows = (await pool.query(`SELECT a.id, a.name, a.zone, to_jsonb(a)->>'serial' AS serial, to_jsonb(a)->>'model' AS model FROM ${t} a WHERE a.client_id=$1 ORDER BY a.name`, [clientId])).rows;
+      for (const r of rows) out.push({ type: t, id: r.id, name: r.name || '', model: r.model || null, serial: r.serial || null, zone: r.zone || null, zone_id: zoneId.get(String(r.zone || '').trim().toLowerCase()) ?? null });
+    }
+    res.json(out);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // The client's zones with their EEST site links.
 app.get('/api/integrations/eest/zone-links', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
