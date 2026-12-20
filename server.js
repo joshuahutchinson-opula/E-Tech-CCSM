@@ -2613,6 +2613,7 @@ async function addAssetSiteZones(clientId) {
 
 // INT-26 (read-only): the client's assets with their site, for Operations Center's client Sites.
 // Each asset's site is its zone text matched to the zones table (zone_id null when it has none).
+// Each asset's status (Online/Offline) is included for Operations Center's offline counts.
 app.get('/api/integrations/eest/site-assets', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
   const clientId = Number(req.query.client_id);
@@ -2622,8 +2623,8 @@ app.get('/api/integrations/eest/site-assets', eestAuth, async (req, res) => {
     const zoneId = new Map(zones.map(z => [z.name.trim().toLowerCase(), z.id]));
     const out = [];
     for (const t of ASSET_SITE_TABLES) {
-      const rows = (await pool.query(`SELECT a.id, a.name, a.zone, to_jsonb(a)->>'serial' AS serial, to_jsonb(a)->>'model' AS model FROM ${t} a WHERE a.client_id=$1 ORDER BY a.name`, [clientId])).rows;
-      for (const r of rows) out.push({ type: t, id: r.id, name: r.name || '', model: r.model || null, serial: r.serial || null, zone: r.zone || null, zone_id: zoneId.get(String(r.zone || '').trim().toLowerCase()) ?? null });
+      const rows = (await pool.query(`SELECT a.id, a.name, a.zone, to_jsonb(a)->>'serial' AS serial, to_jsonb(a)->>'model' AS model, to_jsonb(a)->>'status' AS status FROM ${t} a WHERE a.client_id=$1 ORDER BY a.name`, [clientId])).rows;
+      for (const r of rows) out.push({ type: t, id: r.id, name: r.name || '', model: r.model || null, serial: r.serial || null, status: r.status || null, zone: r.zone || null, zone_id: zoneId.get(String(r.zone || '').trim().toLowerCase()) ?? null });
     }
     res.json(out);
   } catch (err) { res.status(500).json({ error: err.message }); }
