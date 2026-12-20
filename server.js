@@ -2629,6 +2629,20 @@ app.get('/api/integrations/eest/site-assets', eestAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// INT-27 (read-only): one asset's current details, for Operations Center's device panel. 404 when
+// CAMS no longer has it.
+app.get('/api/integrations/eest/assets/:type/:id', eestAuth, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  const type = String(req.params.type), id = Number(req.params.id);
+  if (!ASSET_SITE_TABLES.includes(type) || !Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Bad asset' });
+  try {
+    const a = (await pool.query(`SELECT to_jsonb(a) AS j FROM ${type} a WHERE a.id=$1`, [id])).rows[0]?.j;
+    if (!a) return res.status(404).json({ error: 'Asset not found' });
+    const zone = a.zone ? (await pool.query('SELECT id FROM zones WHERE client_id=$1 AND lower(trim(name))=lower(trim($2))', [a.client_id, a.zone])).rows[0] : null;
+    res.json({ type, id, client_id: a.client_id, name: a.name || '', serial: a.serial || a.serial_number || null, mac: a.mac_address || a.mac || null, ip: a.ip_address || null, status: a.status || null, zone: a.zone || null, zone_id: zone ? zone.id : null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // The client's zones with their EEST site links.
 app.get('/api/integrations/eest/zone-links', eestAuth, async (req, res) => {
   if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
