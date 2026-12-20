@@ -861,6 +861,36 @@ function isClientAccount(req) {
   return req.user.role === 'client_admin' || req.user.role === 'client_user';
 }
 
+// FEAT-021: client admins and client users change several assets' status (Online/Offline) from
+// the asset tables in one request. Each change is checked with the same rules as the asset's own
+// update (their client's assets; a client user only at their sites) and logged; a failed change
+// is reported on its row and the rest still save. Staff edit as before.
+const STATUS_EDIT_TABLES = ['cameras', 'doors', 'servers', 'storage', 'switches', 'intrusion', 'stations', 'monitors'];
+app.post('/api/assets/status', authMiddleware, async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ error: 'DB not connected' });
+  if (!isClientAccount(req)) return res.status(403).json({ error: 'Not authorized' });
+  const changes = Array.isArray(req.body?.changes) ? req.body.changes.slice(0, 500) : null;
+  if (!changes) return res.status(400).json({ error: 'changes must be a list' });
+  const results = [];
+  for (const c of changes) {
+    const table = String(c?.table || ''), id = Number(c?.id), status = c?.status;
+    const out = { table, id: c?.id, ok: false };
+    try {
+      if (!STATUS_EDIT_TABLES.includes(table) || !Number.isInteger(id)) { out.error = 'Not authorized'; results.push(out); continue; }
+      if (status !== 'Online' && status !== 'Offline') { out.error = 'Status must be Online or Offline'; results.push(out); continue; }
+      const asset = (await pool.query(`SELECT name, client_id, zone, status FROM ${table} WHERE id=$1`, [id])).rows[0];
+      if (!asset || asset.client_id !== req.user.client_id || (req.user.role === 'client_user' && !(req.user.zones || []).includes(asset.zone))) { out.error = 'Asset not found'; results.push(out); continue; }
+      if (asset.status !== status) {
+        await pool.query(`UPDATE ${table} SET status=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2 AND client_id=$3`, [status, id, req.user.client_id]);
+        await logActivity(asset.client_id, req.user.username, 'Updated', `${EEST_ASSET_LABEL[table]} ${asset.name || id} status set to ${status} (${await getClientNameById(asset.client_id)})`);
+      }
+      out.ok = true; out.status = status;
+    } catch (err) { out.error = err.message; }
+    results.push(out);
+  }
+  res.json({ results });
+});
+
 const loginRateLimit = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
