@@ -1596,7 +1596,8 @@ app.get('/api/dashboard/service-due', authMiddleware, async (req, res) => {
 // GET /api/mobile/home — the Home figures. Open requests counts the way the
 // dashboard does, Service due uses the dashboard's rows over 30 days instead of
 // 14 (overdue included), and Warranties ending is the Reports page's list
-// (the next 60 days). service_due_soon groups those devices by client and site.
+// (the next 60 days). service_due_soon groups those devices by client and site;
+// warranties_ending_list is that list, soonest first.
 const MOBILE_SERVICE_DUE_DAYS = 30;
 app.get('/api/mobile/home', authMiddleware, async (req, res) => {
   if (!isCamsStaff(req)) return res.status(403).json({ error: 'E-Tech staff only' });
@@ -1613,11 +1614,13 @@ app.get('/api/mobile/home', authMiddleware, async (req, res) => {
       if (!groups.has(key)) groups.set(key, { client: r.client || '', site: r.zone || '', count: 0, due: r.next_service_due });
       groups.get(key).count++;
     }
+    const ending = sortExpiryItems(expiry.items.filter(i => i.days_left >= 0 && i.days_left <= EXPIRY_WINDOW_DAYS));
     res.json({
       open_requests: srs.rows[0].n,
       service_due: due.length,
-      warranties_ending: expiry.items.filter(i => i.days_left >= 0 && i.days_left <= EXPIRY_WINDOW_DAYS).length,
-      service_due_soon: [...groups.values()]
+      warranties_ending: ending.length,
+      service_due_soon: [...groups.values()],
+      warranties_ending_list: ending.map(i => ({ name: i.name, type: i.type, client: i.client_name, site: i.site, label: i.label, expiry_date: i.expiry_date, days_left: i.days_left }))
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4128,9 +4131,11 @@ app.post('/api/ops/tasks/:id/photos', authMiddleware, requireInstallationAccess,
   forwardPhotoToEest(req, res, eestTaskPath(req) + '/photos', 'files');
 });
 
-// ---- My stock and the Device Library (read-only) ----
+// ---- Inventory and the Device Library (read-only) ----
+// ?location=vehicle (the default) | storage | all
 app.get('/api/ops/stock', authMiddleware, requireInstallationAccess, (req, res) => {
-  forwardToEest(req, res, 'GET', '/stock');
+  const loc = ['vehicle', 'storage', 'all'].includes(req.query.location) ? req.query.location : 'vehicle';
+  forwardToEest(req, res, 'GET', '/stock?location=' + loc);
 });
 app.get('/api/ops/device-library', authMiddleware, requireInstallationAccess, (req, res) => {
   forwardToEest(req, res, 'GET', '/device-library');

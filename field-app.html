@@ -260,12 +260,19 @@
       width: 44px; height: 44px; flex-shrink: 0; border-radius: 50%; margin-right: 8px;
       background: var(--accent-fill); color: var(--on-accent); font-size: 15px; font-weight: 700;
     }
-    .today-card { display: flex; align-items: center; gap: 12px; padding: 16px; }
-    .today-card .grow { flex: 1; min-width: 0; }
-    .today-card h2 { font-size: 13px; font-weight: 700; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.06em; }
-    .today-card p { font-size: 19px; font-weight: 700; margin-top: 4px; }
-    .figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
-    .figure { padding: 14px 10px; min-width: 0; }
+    .home-brand { display: flex; justify-content: center; padding: 4px 0 12px; }
+    .home-brand img { height: 40px; width: auto; max-width: 70%; object-fit: contain; }
+    .figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .figure { padding: 14px 10px; min-width: 0; min-height: 88px; text-align: left; display: block; width: 100%; }
+    button.figure:active, button.next-up:active { background: var(--accent-soft); }
+    .figure.late .num { color: var(--danger); }
+    .next-up { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 72px; margin-top: 10px; padding: 14px; text-align: left; }
+    .next-up .nu-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .next-up .nu-label { font-size: 12px; font-weight: 700; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.06em; }
+    .next-up .nu-title { font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
+    .next-up .nu-sub { font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; }
+    .next-up .nu-when { flex-shrink: 0; max-width: 38%; text-align: right; font-size: 13px; font-weight: 600; color: var(--text-2); }
+    .next-up .nu-when.late { color: var(--danger); }
     .figure .num { display: block; font-size: 26px; font-weight: 800; line-height: 1.1; }
     .figure .lbl { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin-top: 6px; line-height: 1.3; overflow-wrap: anywhere; }
 
@@ -298,6 +305,18 @@
     .status-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--dot-offline); }
     .status-dot.online { background: var(--dot-online); }
     .dev-group { content-visibility: auto; contain-intrinsic-size: auto 260px; }
+    .dev-group + .dev-group { margin-top: 10px; }
+    .dev-head { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 8px; padding: 4px 2px; text-align: left; font-size: 14px; font-weight: 700; color: var(--text-2); }
+    .dev-head .dh-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .dev-head .dh-off { flex-shrink: 0; font-size: 13px; font-weight: 600; color: var(--danger); }
+    .dev-head .n { flex-shrink: 0; min-width: 28px; padding: 2px 8px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); font-size: 13px; font-weight: 600; text-align: center; }
+    .dev-head .ti { flex-shrink: 0; font-size: 18px; color: var(--text-2); transition: transform 150ms; }
+    .dev-head[aria-expanded="false"] .ti { transform: rotate(-90deg); }
+    .dev-row { min-height: 56px; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+    .pill.on { background: var(--st-resolved-bg); color: var(--st-resolved); }
+    .pill.off { background: var(--pri-high-bg); color: var(--pri-high); }
+    .inv-qty { font-size: 15px; font-weight: 700; color: var(--text); }
     .head-btn { margin-right: 8px; white-space: nowrap; padding: 0 12px; }
 
     /* ---------- Detail screens (over the tabs, no bottom bar) ---------- */
@@ -541,7 +560,7 @@
 
 <div id="login-page">
   <div class="login-box">
-    <img src="logo.png" alt="" id="login-logo">
+    <img src="logo.png" alt="E-Tech Systems" id="login-logo" class="brand-logo">
     <h1>CAMS Field</h1>
     <p>Service &amp; maintenance on the go</p>
     <button type="button" class="microsoft-btn" data-action="login">
@@ -578,6 +597,7 @@
     <div class="ptr" id="ptr" aria-hidden="true"><span><i class="ti ti-arrow-down" id="ptr-icon"></i><span id="ptr-text">Pull to refresh</span></span></div>
 
     <section class="tab-page active" id="tab-home" aria-labelledby="page-title">
+      <div class="home-brand"><img src="logo.png" alt="E-Tech Systems" class="brand-logo"></div>
       <div class="card install-card" id="install-card" hidden>
         <i class="ti ti-device-mobile-down" aria-hidden="true"></i>
         <div class="ic-text"><strong>Install CAMS Field</strong>for quick access from your home screen</div>
@@ -611,7 +631,7 @@
       <div class="list-toolbar">
         <label class="search"><span class="sr-only">Search devices</span><i class="ti ti-search" aria-hidden="true"></i>
           <input type="search" id="device-search" placeholder="Name, serial, IP or site" autocomplete="off" enterkeyhint="search"></label>
-        <div class="segmented" role="group" aria-label="Which devices" id="device-scope" style="margin-top:8px;"></div>
+        <div class="chip-row" role="group" aria-label="Which devices" id="device-scope"></div>
       </div>
       <div id="device-list"></div>
     </section>
@@ -745,7 +765,8 @@ var currentTab = 'home';
 var taskScope = 'mine';
 var taskFilter = { client: '', site: '', priority: '' };
 var deviceScope = 'all';
-var homeAllDue = false;
+var taskGroup = '';          // '', 'late', 'today' or 'week': My Tasks opened from a Home count
+var deviceOpen = {};         // device group key -> false when collapsed
 // Detail screens, oldest first. Each has one history entry, so the phone's
 // back button or gesture closes the top one.
 var screens = [];
@@ -754,7 +775,6 @@ var ignorePops = 0;          // popstates caused by our own history.go() calls
 var INSTALL_JOBS = null;     // { tech, projects } from /api/installation/jobs
 var installProblem = null;   // { status, message } when the last jobs load failed
 var installLoaded = false;   // a jobs load (or the cache) has answered at least once
-var SEND = null;             // { configured, projects: [{ id, ready, linked }] }
 var instProjectId = '';      // project picked in the tab; '' = all of them
 var instMineOnly = false;
 
@@ -838,7 +858,7 @@ function cacheDataLocally() {
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify({
       assets: ASSETS, sources: DEVICE_SOURCES, serviceRequests: SERVICE_REQUESTS, clients: CLIENT_LIST,
-      home: HOME, tasks: TASKS, installJobs: INSTALL_JOBS, send: SEND, cachedAt: lastUpdatedAt || new Date().toISOString()
+      home: HOME, tasks: TASKS, installJobs: INSTALL_JOBS, cachedAt: lastUpdatedAt || new Date().toISOString()
     }));
   } catch (e) { /* storage full or unavailable — offline mode just won't have cached data */ }
 }
@@ -856,7 +876,6 @@ function loadCachedData() {
     DEVICE_SOURCES = cached.sources || {};
     HOME = cached.home || null;
     TASKS = cached.tasks || null;
-    SEND = cached.send || null;
     setClients(cached.clients || []);
     INSTALL_JOBS = cached.installJobs || null;
     installLoaded = true;
@@ -1131,7 +1150,7 @@ function resetState() {
   ASSET_TYPES.forEach(function(t) { ASSETS[t.key] = []; });
   SERVICE_REQUESTS = []; DEVICE_SOURCES = {}; HOME = null; setClients([]);
   TASKS = null; taskProblem = null; TASK_EXTRA = {}; taskFilter = { client: '', site: '', priority: '' };
-  INSTALL_JOBS = null; installProblem = null; installLoaded = false; instProjectId = ''; SEND = null;
+  INSTALL_JOBS = null; installProblem = null; installLoaded = false; instProjectId = ''; taskGroup = ''; deviceOpen = {};
   Object.keys(LISTS).forEach(function(k) { LISTS[k].items = null; LISTS[k].error = null; });
   if (screens.length) { ignorePops++; history.go(-screens.length); screens = []; }
   document.getElementById('app-shell').classList.remove('detail-open');
@@ -1181,7 +1200,7 @@ function doLogout() {
   localStorage.removeItem('userPhoto');
   localStorage.removeItem(CACHE_KEY);
   localStorage.removeItem(QUEUE_KEY);
-  Object.keys(LISTS).forEach(function(k) { localStorage.removeItem(LIST_KEY + k); });
+  Object.keys(LISTS).concat('stock').forEach(function(k) { localStorage.removeItem(LIST_KEY + k); });   // 'stock': the old My stock list
   queuedPhotos('readwrite', function(s) { return s.clear(); }).catch(function() {});
   stopTimers();
   closeAllSheets();
@@ -1309,7 +1328,6 @@ async function doLoadData(opts) {
         apiCall('/client-names'),
         optional(apiCall('/mobile/home')),
         optional(apiCall('/mobile/device-sources')),
-        optional(apiCall('/installation/send-to-cams')),
         loadTasks(),
         loadInstallJobs()
       ])
@@ -1320,7 +1338,6 @@ async function doLoadData(opts) {
     setClients(results[n + 1] || []);
     HOME = results[n + 2] || HOME;
     if (results[n + 3]) setDeviceSources(results[n + 3]);
-    SEND = results[n + 4];
     dataLoaded = true;
     lastLoadFailed = false;
     lastUpdatedAt = new Date().toISOString();
@@ -1475,7 +1492,7 @@ function workRows() {
   }
   function addSr(r, t) {
     add('sr', String(r.id), dueOf(t, r), {
-      title: r.subject || 'Service request', sub: [r.sr_id, r.client, ticketPeople(r, t).join(', ') || 'Unassigned'],
+      title: r.subject || 'Service request', sub: [r.sr_id, r.client, ticketPeople(r, t).join(', ') || 'Unassigned'], ref: r.sr_id, code: (t && taskClient(t)) || r.client || '',
       client: r.client || '', site: r.site || '', priority: priorityKey(r.priority), mine: isMine(r) || !!(t && t.mine), status: r.status
     });
   }
@@ -1485,7 +1502,7 @@ function workRows() {
     if (t.status === 'complete' || (r && !isOpenTicket(r))) return;
     if (r) addSr(r, t);
     else add('task', t.id, dueOf(t, null), {
-      title: t.title, sub: [(t.request && t.request.code) || t.projectName, taskClient(t), t.assignees.join(', ') || 'Unassigned'],
+      title: t.title, sub: [(t.request && t.request.code) || t.projectName, taskClient(t), t.assignees.join(', ') || 'Unassigned'], ref: (t.request && t.request.code) || t.projectName, code: taskClient(t),
       client: taskClient(t), site: t.site, priority: priorityKey(t.priority), mine: t.mine, status: TASK_STATUS[t.status] || t.status
     });
   });
@@ -1554,8 +1571,6 @@ function renderHeader() {
   else if (currentTab === 'tasks') {
     var on = Object.keys(taskFilter).filter(function(k) { return taskFilter[k]; }).length;
     html = '<button type="button" class="btn small head-btn" data-action="task-filter"><i class="ti ti-filter" aria-hidden="true"></i> Filter' + (on ? ' · ' + on : '') + '</button>';
-  } else if (currentTab === 'install' && SEND && SEND.configured) {
-    html = '<button type="button" class="btn small primary head-btn" data-action="send-cams"' + (sendCount() ? '' : ' disabled') + '>Send to CAMS · ' + sendCount() + '</button>';
   }
   document.getElementById('header-action').innerHTML = html;
 }
@@ -1583,29 +1598,70 @@ function segButtons(action, options, current) {
 }
 
 // ---------- Home ----------
+// A summary of My Tasks (mine: Overdue, Today, This week, and the next one)
+// and the CAMS dashboard's figures. Each opens its list.
+var HOME_GROUPS = [['late', 'Overdue'], ['today', 'Today'], ['week', 'This week']];
+function nextUp(rows) {
+  var mine = rows.filter(function(w) { return w.mine; });
+  var at = function(w) { return w.due.day + (w.due.at ? w.due.at.toISOString().slice(10) : 'T99'); };
+  var soon = mine.filter(function(w) { return w.due && !w.late; }).sort(function(a, b) { return at(a).localeCompare(at(b)); });
+  return soon[0] || mine.find(function(w) { return w.late; }) || mine[0] || null;
+}
+function nextUpWhen(w) {
+  if (w.late) return w.late;
+  if (!w.due) return w.status || '';
+  return (w.group === 'today' ? 'Today' : fmtShortDay(w.due.day)) + (w.due.at ? ' · ' + fmtTime(w.due.at) : '');
+}
 function renderHome() {
   renderInstallUI();
   var el = document.getElementById('home-body');
   if (!dataLoaded) { el.innerHTML = skeletons(3, 96); return; }
-  var due = workRows().filter(function(w) { return w.mine && (w.group === 'late' || w.group === 'today'); });
-  var late = due.filter(function(w) { return w.group === 'late'; }).length;
-  var html = '<div class="card today-card"><div class="grow"><h2>Today</h2><p>' + esc(plural(due.length, 'task')) + ' · ' +
-    '<span' + (late ? ' class="late"' : '') + '>' + late + ' overdue</span></p></div>' +
-    '<button type="button" class="btn primary" data-action="go-tasks">Open</button></div>';
-  function fig(n, label) { return '<div class="card figure"><span class="num">' + (n == null ? '–' : esc(n)) + '</span><span class="lbl">' + label + '</span></div>'; }
-  html += '<div class="figures">' + fig(HOME && HOME.open_requests, 'Open requests') + fig(HOME && HOME.service_due, 'Service due in 30 days') + fig(HOME && HOME.warranties_ending, 'Warranties ending') + '</div>';
-  html += '<h2 class="section-title">Service due soon</h2>';
-  var list = (HOME && HOME.service_due_soon) || [], today = ymdIn(new Date());
-  if (!list.length) html += '<div class="card">' + emptyState('ti-calendar-check', HOME ? 'Nothing due in the next 30 days' : 'Not loaded yet', '') + '</div>';
-  else {
-    html += '<div class="card rows">' + (homeAllDue ? list : list.slice(0, 8)).map(function(g) {
-      var days = daysBetween(today, g.due);
-      return '<div class="row-item"><span class="ri-main"><span class="ri-title">' + esc([g.client || 'Unknown', g.site || 'No site'].join(' · ')) + '</span><span class="ri-sub">' + esc(plural(g.count, 'device')) + '</span></span>' +
-        '<span class="ri-right' + (days < 0 ? ' late' : days <= 14 ? ' soon' : '') + '">' + (days < 0 ? 'Overdue · ' : '') + esc(fmtDate(g.due)) + '</span></div>';
-    }).join('') + '</div>';
-    if (list.length > 8 && !homeAllDue) html += '<button type="button" class="btn small block" style="margin-top:10px;" data-action="home-all-due">Show all ' + list.length + '</button>';
+  var rows = workRows(), counts = { late: 0, today: 0, week: 0 };
+  rows.forEach(function(w) { if (w.mine && counts[w.group] !== undefined) counts[w.group]++; });
+  function fig(n, label, action, id, cls) {
+    return '<button type="button" class="card figure' + (cls || '') + '" data-action="' + action + '" data-id="' + id + '"><span class="num">' + (n == null ? '–' : esc(n)) + '</span><span class="lbl">' + label + '</span></button>';
   }
+  var html = '<h2 class="section-title">My Tasks</h2><div class="figures">' + HOME_GROUPS.map(function(g) {
+    return fig(counts[g[0]], g[1], 'home-tasks', g[0], g[0] === 'late' && counts.late ? ' late' : '');
+  }).join('') + '</div>';
+  var w = nextUp(rows);
+  html += w
+    ? '<button type="button" class="card next-up" data-action="' + (w.kind === 'sr' ? 'open-sr' : 'open-task') + '" data-id="' + esc(w.id) + '"><span class="nu-main"><span class="nu-label">Next up</span><span class="nu-title">' + esc(w.title) + '</span>' +
+      '<span class="nu-sub">' + esc([w.ref, w.code].filter(Boolean).join(' · ')) + '</span></span><span class="nu-when' + (w.late ? ' late' : '') + '">' + esc(nextUpWhen(w)) + '</span></button>'
+    : '<div class="card next-up"><span class="nu-main"><span class="nu-label">Next up</span><span class="nu-sub">Nothing assigned to you</span></span></div>';
+  html += '<h2 class="section-title">CAMS dashboard</h2><div class="figures">' +
+    fig(HOME && HOME.open_requests, 'Open requests', 'open-home-list', 'requests') +
+    fig(HOME && HOME.service_due, 'Service due in 30 days', 'open-home-list', 'due') +
+    fig(HOME && HOME.warranties_ending, 'Warranties ending', 'open-home-list', 'warranties') + '</div>';
   el.innerHTML = html;
+}
+// The lists behind the dashboard tiles, counted as /api/mobile/home counts them.
+function homeListScreen(s) {
+  var today = ymdIn(new Date()), list, html;
+  if (s.id === 'requests') {
+    list = SERVICE_REQUESTS.filter(function(r) { return r.status !== 'Resolved' && !r.is_demo; });
+    html = list.length ? '<div class="card rows">' + list.map(function(r) {
+      return '<button type="button" class="row-item" data-action="open-sr" data-id="' + esc(r.id) + '"><span class="ri-icon sr"><i class="ti ti-headset" aria-hidden="true"></i></span>' +
+        '<span class="ri-main"><span class="ri-title">' + esc(r.subject || 'Service request') + '</span><span class="ri-sub">' + esc([r.sr_id, r.client, r.site].filter(Boolean).join(' · ')) + '</span></span>' +
+        '<span class="ri-right">' + esc(r.status || '') + '</span></button>';
+    }).join('') + '</div>' : emptyState('ti-mood-check', 'No open requests', '');
+    return { title: 'Open requests', sub: plural(list.length, 'request'), html: html };
+  }
+  if (s.id === 'due') {
+    list = (HOME && HOME.service_due_soon) || [];
+    html = list.length ? '<div class="card rows">' + list.map(function(g) {
+      var days = daysBetween(today, g.due);
+      return '<div class="row-item"><span class="ri-main"><span class="ri-title">' + esc([g.client || 'Unknown', g.site || 'No site'].join(' › ')) + '</span><span class="ri-sub">' + esc(plural(g.count, 'device')) + '</span></span>' +
+        '<span class="ri-right' + (days < 0 ? ' late' : days <= 14 ? ' soon' : '') + '">' + (days < 0 ? 'Overdue · ' : '') + esc(fmtDate(g.due)) + '</span></div>';
+    }).join('') + '</div>' : emptyState('ti-calendar-check', HOME ? 'Nothing due in the next 30 days' : 'Not loaded yet', '');
+    return { title: 'Service due in 30 days', sub: plural((HOME && HOME.service_due) || 0, 'device') + ', overdue included', html: html };
+  }
+  list = (HOME && HOME.warranties_ending_list) || [];
+  html = list.length ? '<div class="card rows">' + list.map(function(i) {
+    return '<div class="row-item"><span class="ri-main"><span class="ri-title">' + esc(i.name) + '</span><span class="ri-sub">' + esc([i.client, i.site, i.label].filter(Boolean).join(' · ')) + '</span></span>' +
+      '<span class="ri-right' + (i.days_left <= 14 ? ' soon' : '') + '">' + esc(fmtDate(i.expiry_date)) + '</span></div>';
+  }).join('') + '</div>' : emptyState('ti-shield-check', HOME ? 'No warranties ending soon' : 'Not loaded yet', '');
+  return { title: 'Warranties ending', sub: 'In the next 60 days', html: html };
 }
 
 // ---------- My Tasks ----------
@@ -1614,20 +1670,23 @@ function renderTasks() {
   var el = document.getElementById('task-list');
   if (!dataLoaded) { el.innerHTML = skeletons(5, 64); return; }
   var all = workRows().filter(function(w) {
-    return (!taskFilter.client || w.client === taskFilter.client) && (!taskFilter.site || w.site === taskFilter.site) && (!taskFilter.priority || w.priority === taskFilter.priority);
+    return (!taskGroup || w.group === taskGroup) && (!taskFilter.client || w.client === taskFilter.client) && (!taskFilter.site || w.site === taskFilter.site) && (!taskFilter.priority || w.priority === taskFilter.priority);
   });
   var mine = all.filter(function(w) { return w.mine; });
   document.getElementById('task-scope').innerHTML = segButtons('task-scope', [['mine', 'Mine · ' + mine.length], ['all', 'Everyone · ' + all.length]], taskScope);
   var on = ['client', 'site', 'priority'].map(function(k) { return taskFilter[k]; }).filter(Boolean);
-  document.getElementById('task-filter-note').innerHTML = on.length
-    ? '<button type="button" class="chip" style="margin-top:8px;max-width:100%;white-space:normal;" data-action="task-filter-clear" aria-label="Clear filter: ' + esc(on.join(', ')) + '">' + esc(on.join(' · ')) + ' <i class="ti ti-x" aria-hidden="true"></i></button>' : '';
+  var groupName = taskGroup ? TASK_GROUPS.find(function(g) { return g[0] === taskGroup; })[1] : '';
+  document.getElementById('task-filter-note').innerHTML = (groupName
+    ? '<button type="button" class="chip" style="margin-top:8px;margin-right:8px;" data-action="task-group-clear" aria-label="Show all, not only ' + esc(groupName) + '">' + esc(groupName) + ' <i class="ti ti-x" aria-hidden="true"></i></button>' : '') + (on.length
+    ? '<button type="button" class="chip" style="margin-top:8px;max-width:100%;white-space:normal;" data-action="task-filter-clear" aria-label="Clear filter: ' + esc(on.join(', ')) + '">' + esc(on.join(' · ')) + ' <i class="ti ti-x" aria-hidden="true"></i></button>' : '');
   var rows = taskScope === 'mine' ? mine : all;
   var html = taskProblem ? staleNote(taskProblem, 'tasks') : '';
   TASK_GROUPS.forEach(function(g) {
     var list = rows.filter(function(w) { return w.group === g[0]; });
     if (list.length) html += '<h2 class="group-head' + (g[0] === 'late' ? ' late' : '') + '"><span>' + g[1] + '</span><span class="n">' + list.length + '</span></h2><div class="card rows">' + list.map(workRow).join('') + '</div>';
   });
-  if (!rows.length) html += on.length ? emptyState('ti-filter', 'Nothing matches the filter', '', 'Clear filter', 'task-filter-clear')
+  if (!rows.length) html += taskGroup && !on.length ? emptyState('ti-mood-check', 'Nothing ' + (taskGroup === 'late' ? 'overdue' : groupName === 'Today' ? 'due today' : 'due this week'), '', 'Show all', 'task-group-clear')
+    : on.length ? emptyState('ti-filter', 'Nothing matches the filter', '', 'Clear filter', 'task-filter-clear')
     : taskScope === 'mine' ? emptyState('ti-mood-check', 'Nothing assigned to you', 'Tasks and service requests assigned to you show here.', 'See everyone\'s', 'task-everyone')
     : emptyState('ti-mood-check', 'No open tasks', '', 'Refresh', 'refresh');
   el.innerHTML = html;
@@ -1669,34 +1728,51 @@ function onlineHtml(d) {
   var on = isDeviceOnline(d.status);
   return '<span class="dstat ' + (on ? 'on' : 'off') + '"><span class="status-dot' + (on ? ' online' : '') + '" aria-hidden="true"></span>' + (on ? 'Online' : 'Offline') + '</span>';
 }
+function devicePill(on) { return '<span class="pill ' + (on ? 'on' : 'off') + '">' + (on ? 'Online' : 'Offline') + '</span>'; }
 function deviceRow(d) {
   var r = d.raw, t = ASSET_TYPE[d.type];
-  return '<button type="button" class="row-item" data-action="open-device" data-type="' + d.type + '" data-id="' + esc(r.id) + '">' +
+  return '<button type="button" class="row-item dev-row" data-action="open-device" data-type="' + d.type + '" data-id="' + esc(r.id) + '">' +
     '<span class="ri-icon"><i class="ti ' + t.icon + '" aria-hidden="true"></i></span>' +
     '<span class="ri-main"><span class="ri-title">' + esc(deviceName(r)) + '</span><span class="ri-sub">' + esc([t.label, r.ip_address].filter(Boolean).join(' · ')) + '</span></span>' +
-    '<span class="ri-right">' + onlineHtml(r) + '</span></button>';
+    '<span class="ri-right">' + devicePill(d.on) + '</span></button>';
+}
+// Devices with their search text and group, built once per data load (not per keystroke).
+var deviceIndex = null, deviceIndexOf = null;
+function indexedDevices() {
+  if (deviceIndex && deviceIndexOf === ASSETS) return deviceIndex;
+  deviceIndexOf = ASSETS;
+  deviceIndex = allDevices().map(function(d) {
+    var r = d.raw, code = getClientFromId(r.client_id), site = deviceSite(r);
+    return { type: d.type, raw: r, on: isDeviceOnline(r.status), code: code, site: site, key: code + ' › ' + site, name: deviceName(r),
+      text: lc([r.name, r.serial, deviceSource(d.type, r).serial, r.ip_address, code, site].filter(Boolean).join('\n')) };
+  });
+  return deviceIndex;
 }
 function renderDevices() {
   var el = document.getElementById('device-list');
   if (!dataLoaded) { el.innerHTML = skeletons(6, 60); return; }
-  var raw = document.getElementById('device-search').value.trim(), q = lc(raw);
-  var found = allDevices().filter(function(d) {
-    var r = d.raw;
-    return !q || [r.name, r.serial, deviceSource(d.type, r).serial, r.ip_address, devicePlace(r)].some(function(v) { return lc(v).indexOf(q) !== -1; });
-  });
-  var offline = found.filter(function(d) { return !isDeviceOnline(d.raw.status); });
-  document.getElementById('device-scope').innerHTML = segButtons('device-scope', [['all', 'All'], ['offline', 'Offline · ' + offline.length]], deviceScope);
+  var q = lc(document.getElementById('device-search').value.trim());
+  var found = indexedDevices().filter(function(d) { return !q || d.text.indexOf(q) !== -1; });
+  var offline = found.filter(function(d) { return !d.on; });
+  document.getElementById('device-scope').innerHTML = [['all', 'All'], ['offline', 'Offline · ' + offline.length]].map(function(o) {
+    return '<button type="button" class="chip" data-action="device-scope" data-value="' + o[0] + '" aria-pressed="' + (o[0] === deviceScope) + '">' + esc(o[1]) + '</button>';
+  }).join('');
   var list = deviceScope === 'offline' ? offline : found;
   if (!list.length) {
-    el.innerHTML = q ? emptyState('ti-search', 'No devices match “' + raw + '”', '', 'Clear search', 'device-clear')
+    el.innerHTML = q ? emptyState('ti-search', 'No devices match', '', 'Clear search', 'device-clear')
       : deviceScope === 'offline' ? emptyState('ti-circle-check', 'Everything\'s online', '') : emptyState('ti-devices', 'No devices yet', 'Devices added in CAMS appear here.', 'Refresh', 'refresh');
     return;
   }
   var groups = {};
-  list.forEach(function(d) { var k = devicePlace(d.raw); (groups[k] = groups[k] || []).push(d); });
-  el.innerHTML = Object.keys(groups).sort(function(a, b) { return a.localeCompare(b); }).map(function(k) {
-    var g = groups[k].sort(function(a, b) { return deviceName(a.raw).localeCompare(deviceName(b.raw), undefined, { numeric: true }); });
-    return '<section class="dev-group"><h2 class="group-head"><span>' + esc(k) + '</span><span class="n">' + g.length + '</span></h2><div class="card rows">' + g.map(deviceRow).join('') + '</div></section>';
+  list.forEach(function(d) { (groups[d.key] = groups[d.key] || []).push(d); });
+  el.innerHTML = Object.keys(groups).sort(function(a, b) { return a.localeCompare(b, undefined, { numeric: true }); }).map(function(k, i) {
+    var g = groups[k].sort(function(a, b) { return (a.on - b.on) || a.name.localeCompare(b.name, undefined, { numeric: true }); });
+    var off = g.filter(function(d) { return !d.on; }).length, open = q || deviceOpen[k] !== false, id = 'dev-g' + i;
+    return '<section class="dev-group"><h2><button type="button" class="dev-head" data-action="device-group" data-key="' + esc(k) + '" aria-expanded="' + !!open + '" aria-controls="' + id + '">' +
+      '<i class="ti ti-chevron-down" aria-hidden="true"></i><span class="dh-name">' + esc(g[0].code) + ' › ' + esc(g[0].site) + '</span>' +
+      (off && deviceScope !== 'offline' ? '<span class="dh-off">' + off + ' offline</span>' : '') +
+      '<span class="n" aria-label="' + esc(plural(g.length, 'device')) + '">' + g.length + '</span></button></h2>' +
+      '<div class="card rows" id="' + id + '"' + (open ? '' : ' hidden') + '>' + (open ? g.map(deviceRow).join('') : '') + '</div></section>';
   }).join('');
 }
 
@@ -1946,7 +2022,6 @@ async function saveInstallDevice(btn) {
     instAfterChange(sheet, true);
     closeSheet(sheet);
     toast('Saved to Operations Center', 'success');
-    reloadSendCounts();
   } catch (err) {
     if (err.isAuth) return;
     if (err.isOffline) {
@@ -2003,50 +2078,6 @@ async function addInstallPhoto(input) {
   if (res) instAfterChange(sheet, false);
 }
 
-// ---------- Send to CAMS ----------
-// Installed devices not sent yet, for the picked project or all of them.
-function sendList() {
-  return ((SEND && SEND.projects) || []).filter(function(p) { return p.ready > 0 && (!instProjectId || p.id === instProjectId); }).map(function(p) {
-    var job = instProjects().find(function(x) { return x.id === p.id; });
-    return Object.assign({ name: job ? job.name : 'Project' }, p);
-  });
-}
-function sendCount() { return sendList().reduce(function(n, p) { return n + p.ready; }, 0); }
-async function reloadSendCounts() {
-  try { SEND = await apiCall('/installation/send-to-cams'); cacheDataLocally(); renderHeader(); } catch (e) {}
-}
-function openSendSheet() {
-  var list = sendList(), can = list.filter(function(p) { return p.linked; });
-  if (!list.length) return;
-  openSheet({
-    title: 'Send to CAMS', kind: 'send',
-    html: '<p class="ds-sub">These installed devices will be added to the client\'s devices in CAMS.</p><div class="card rows">' + list.map(function(p) {
-      return '<div class="row-item"><span class="ri-main"><span class="ri-title">' + esc(p.name) + '</span>' + (p.linked ? '' : '<span class="ri-sub" style="white-space:normal;">The client isn\'t linked to CAMS yet. Ask an admin.</span>') + '</span><span class="ri-right">' + esc(plural(p.ready, 'device')) + '</span></div>';
-    }).join('') + '</div>',
-    actions: '<button type="button" class="btn" data-sheet-close>Cancel</button><button type="button" class="btn primary" data-action="send-cams-confirm"' + (can.length ? '' : ' disabled') + '>Send</button>'
-  });
-}
-async function sendToCams(btn) {
-  var list = sendList().filter(function(p) { return p.linked; }), total = 0, problems = [];
-  btn.disabled = true;
-  btn.textContent = 'Sending…';
-  for (var i = 0; i < list.length; i++) {
-    try {
-      var res = await apiCall('/installation/send-to-cams', { method: 'POST', body: JSON.stringify({ projectId: list[i].id }) });
-      total += res.total || 0;
-      (res.errors || []).forEach(function(e) { problems.push(e.error); });
-    } catch (err) {
-      if (err.isAuth) return;
-      problems.push(err.isOffline ? 'Sending to CAMS needs a connection. Try again once you\'re back online.' : err.message);
-      if (err.isOffline) break;
-    }
-  }
-  closeSheet(topSheet('send'));
-  if (total) toast(plural(total, 'device') + ' sent to CAMS', 'success');
-  if (problems.length) toast(problems[0] + (problems.length > 1 ? ' (and ' + (problems.length - 1) + ' more)' : ''), 'error');
-  if (total) reloadAfterWrite(); else reloadSendCounts();
-}
-
 // A photo that won't load (offline, or its signed link expired) becomes a
 // placeholder tile; a library picture that won't load is left out.
 document.addEventListener('error', function(e) {
@@ -2063,7 +2094,7 @@ document.addEventListener('error', function(e) {
 // DETAIL SCREENS (Task, Service request, Device, and those under More)
 // ============================================================
 // Each builder returns { title, sub, html, foot }, or null when the thing is gone.
-var SCREEN = { task: taskScreen, sr: ticketScreen, device: deviceScreen, stock: stockScreen, library: libraryScreen, 'library-item': libraryItemScreen, notifications: notificationsScreen, help: helpScreen };
+var SCREEN = { task: taskScreen, sr: ticketScreen, device: deviceScreen, 'home-list': homeListScreen, stock: stockScreen, library: libraryScreen, 'library-item': libraryItemScreen, notifications: notificationsScreen, help: helpScreen };
 
 function openScreen(s) {
   var body = document.querySelector('.detail-body');
@@ -2075,7 +2106,8 @@ function openScreen(s) {
   history.pushState({ fa: 'screen' }, '');
   renderScreen({ focus: true });
   if (s.kind === 'task') loadTaskExtra(s.id);
-  if (s.kind === 'stock' || s.kind === 'library') loadList(s.kind);
+  if (s.kind === 'stock') loadList(stockKind(s));
+  if (s.kind === 'library') loadList(s.kind);
 }
 function closeScreen() { if (screens.length) history.back(); }
 function topScreen(kind) { var s = screens[screens.length - 1]; return s && (!kind || s.kind === kind) ? s : null; }
@@ -2396,15 +2428,17 @@ function renderMore() {
   var name = getFieldTechName() || 'E-Tech staff', role = (TASKS && TASKS.tech && TASKS.tech.role) || 'E-Tech staff';
   document.getElementById('more-body').innerHTML =
     '<div class="card profile-head"><div class="avatar" aria-hidden="true">' + esc(initials(name)) + '</div><div><div class="profile-name">' + esc(name) + '</div><div class="profile-meta">' + esc(role) + '</div></div></div>' +
-    '<div class="card rows" style="margin-top:14px;">' + [['stock', 'My stock', 'ti-truck'], ['library', 'Device Library', 'ti-books'], ['notifications', 'Notifications', 'ti-bell'], ['help', 'Help', 'ti-help-circle']].map(function(m) {
+    '<div class="card rows" style="margin-top:14px;">' + [['stock', 'Inventory', 'ti-packages'], ['library', 'Device Library', 'ti-books'], ['notifications', 'Notifications', 'ti-bell'], ['help', 'Help', 'ti-help-circle']].map(function(m) {
       return '<button type="button" class="row-item" data-action="open-more" data-id="' + m[0] + '"><span class="ri-icon"><i class="ti ' + m[2] + '" aria-hidden="true"></i></span><span class="ri-main"><span class="ri-title">' + m[1] + '</span></span><i class="ti ti-chevron-right chev" aria-hidden="true"></i></button>';
     }).join('') + '</div>' +
     '<button type="button" class="btn block danger" style="margin-top:14px;" data-action="logout"><i class="ti ti-logout" aria-hidden="true"></i> Sign out</button>';
 }
 
-// ---------- My stock and Device Library (read-only lists from Operations Center) ----------
+// ---------- Inventory and Device Library (read-only lists from Operations Center) ----------
 // Loaded when opened; the last answer is kept on the phone for offline use.
-var LISTS = { stock: { path: '/ops/stock', items: null, error: null }, library: { path: '/ops/device-library', items: null, error: null } };
+var LISTS = {
+  'stock-vehicle': { path: '/ops/stock?location=vehicle', items: null, error: null }, 'stock-storage': { path: '/ops/stock?location=storage', items: null, error: null },
+  'stock-all': { path: '/ops/stock?location=all', items: null, error: null }, library: { path: '/ops/device-library', items: null, error: null } };
 var LIST_KEY = 'fieldapp_list_';
 async function loadList(kind) {
   var l = LISTS[kind];
@@ -2426,15 +2460,27 @@ function listBody(kind, render) {
   var l = LISTS[kind];
   return l.error ? emptyState('ti-alert-circle', 'Couldn\'t load this', l.error, 'Try again', 'reload-list') : !l.items ? skeletons(5, 60) : render(l.items);
 }
-function stockScreen() {
-  return { title: 'My stock', sub: 'On your vehicle', html: listBody('stock', function(items) {
-    if (!items.length) return emptyState('ti-truck', 'Nothing on your vehicle', 'Inventory whose location is your vehicle in Operations Center shows here.');
-    return '<div class="card rows">' + items.map(function(i) {
-      return '<div class="row-item"><span class="ri-main"><span class="ri-title">' + esc(i.name) + '</span><span class="ri-sub" style="white-space:normal;">' +
-        esc([[i.manufacturer, i.model].filter(Boolean).join(' '), i.serialNumber ? 'S/N ' + i.serialNumber : '', i.partNumber, i.sizeSpec, i.projectName ? 'For ' + i.projectName : ''].filter(Boolean).join(' · ') || i.category || '') + '</span></span>' +
-        '<span class="ri-right">' + esc(i.kind === 'unit' ? '1' : i.quantity) + '</span></div>';
-    }).join('') + '</div>';
-  }) };
+// Inventory: My vehicle (the default), the Storage unit or all of it. No prices.
+var STOCK_LOCS = [['vehicle', 'My vehicle'], ['storage', 'Storage unit'], ['all', 'All']];
+function stockKind(s) { return 'stock-' + (s.drafts.loc || 'vehicle'); }
+function stockRows(s) {
+  var items = LISTS[stockKind(s)].items || [], q = lc(s.drafts.search).trim();
+  var found = items.filter(function(i) { return !q || [i.name, i.manufacturer, i.model, i.partNumber, i.serialNumber, i.category, i.locationName].some(function(v) { return lc(v).indexOf(q) !== -1; }); });
+  if (!found.length) return q ? emptyState('ti-search', 'No items match', '') : emptyState('ti-packages', (s.drafts.loc || 'vehicle') === 'vehicle' ? 'Nothing on your vehicle' : 'Nothing here', 'Inventory from Operations Center shows here.');
+  return '<div class="card rows">' + found.slice(0, 300).map(function(i) {
+    return '<div class="row-item"><span class="ri-main"><span class="ri-title">' + esc(i.name) + '</span><span class="ri-sub" style="white-space:normal;">' +
+      esc([[i.manufacturer, i.model].filter(Boolean).join(' ') || i.partNumber || i.category, i.locationName].filter(Boolean).join(' · ')) + '</span></span>' +
+      '<span class="ri-right"><span class="inv-qty">' + esc(i.kind === 'unit' ? 1 : i.quantity) + '</span><span class="sr-only"> in stock</span></span></div>';
+  }).join('') + '</div>' + (found.length > 300 ? '<p class="hint">Showing 300 of ' + found.length + '. Search to narrow it down.</p>' : '');
+}
+function stockScreen(s) {
+  var loc = s.drafts.loc || 'vehicle';
+  var chips = '<div class="chip-row" role="group" aria-label="Location" style="margin:0 -16px 12px;">' + STOCK_LOCS.map(function(o) {
+    return '<button type="button" class="chip" data-action="stock-loc" data-value="' + o[0] + '" aria-pressed="' + (o[0] === loc) + '">' + o[1] + '</button>';
+  }).join('') + '</div>';
+  return { title: 'Inventory', sub: 'From Operations Center', html: '<label class="search" style="margin-bottom:8px;"><span class="sr-only">Search inventory</span><i class="ti ti-search" aria-hidden="true"></i>' +
+    '<input type="search" data-draft="search" id="stock-search" placeholder="Item, model or part number" autocomplete="off" enterkeyhint="search" value="' + esc(s.drafts.search || '') + '"></label>' + chips +
+    listBody(stockKind(s), function() { return '<div id="stock-rows">' + stockRows(s) + '</div>'; }) };
 }
 var LIB_CATEGORY = { camera: 'Camera', 'access-control': 'Access control', nvr: 'NVR', server: 'Server', analytics: 'VMS', intercom: 'Intercom', 'switch': 'Switch', 'poe-injector': 'PoE injector', 'patch-panel': 'Patch panel', rack: 'Rack', ups: 'UPS', other: 'Other' };
 function libraryRows(s) {
@@ -2705,8 +2751,7 @@ function setTheme(theme) {
   localStorage.setItem('ccsm_theme', theme);
   var meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', theme === 'light' ? '#ffffff' : theme === 'jet-black' ? '#000000' : '#141724');
-  var logo = document.getElementById('login-logo');
-  if (logo) logo.src = theme === 'light' ? 'logo-light.png' : 'logo.png';
+  document.querySelectorAll('.brand-logo').forEach(function(img) { img.src = theme === 'light' ? 'black-logo.png' : 'logo.png'; });
   document.querySelectorAll('[data-action="theme"]').forEach(function(b) { b.setAttribute('aria-pressed', String(b.dataset.theme === theme)); });
 }
 
@@ -2785,10 +2830,10 @@ function fieldTourSteps() {
     { title: 'Welcome to CAMS Field', text: 'CAMS Field puts your tasks, service requests, installs and every client\'s devices on your phone. This quick tour shows you around.' },
     { target: ['#install-card'], title: 'Install the app', text: 'Tap Install to add CAMS Field to your home screen, so it opens full screen like any other app. On an iPhone, open this page in Safari, tap Share, then Add to Home Screen. If it\'s already on your home screen, you\'re set.' },
     { target: [tab('tasks')], title: 'My Tasks', text: 'Your Operations Center tasks and service requests in one list, overdue first. Switch to Everyone to see the whole team\'s, or filter by client, site and priority. Open a task to tick its checklist, comment, add a photo or mark it complete. Open a request to set it to Waiting on client or resolve it.' },
-    { target: [tab('install')], title: 'Install', text: 'Your installation jobs. Pick a project or search, tap a device, set its status, add a photo and fill in its serial, MAC, IP and firmware. Send to CAMS adds the installed devices to the client\'s list. Maintenance visits show here too.' },
-    { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment by site, online or offline. Search by name, serial, IP or site. A device shows its details and any open request. Cameras also show their login; clients never see it.' },
+    { target: [tab('install')], title: 'Install', text: 'Your installation jobs. Pick a project or search, tap a device, set its status, add a photo and fill in its serial, MAC, IP and firmware. Sending to CAMS stays in Operations Center. Maintenance visits show here too.' },
+    { target: [tab('devices')], title: 'Devices', text: 'Every client\'s equipment by client and site, offline first. Search by name, serial, IP or site, or tap Offline. A device shows its details and any open request. Cameras also show their login; clients never see it.' },
     { title: 'Working offline', text: 'With no signal, the app shows what\'s saved on this phone. Your changes are kept, a badge at the top shows how many are waiting, and they sync when you\'re back online (tap the badge to sync now). Pull down to refresh.' },
-    { target: [tab('more')], title: 'Need help?', text: 'More has the stock on your vehicle, the Device Library, your notifications and Help, which replays this tour. If something isn\'t working, email support@e-techsystemsja.com.', last: true }
+    { target: [tab('more')], title: 'Need help?', text: 'More has Inventory (your vehicle, the storage unit or all of it), the Device Library, your notifications and Help, which replays this tour. If something isn\'t working, email support@e-techsystemsja.com.', last: true }
   ];
 }
 function maybeStartFieldTour() {
@@ -2928,8 +2973,10 @@ document.addEventListener('click', function(e) {
     case 'logout-sync': logoutAfterSync(); break;
     case 'logout-force': closeAllSheets(); doLogout(); break;
     case 'theme': setTheme(el.dataset.theme); break;
-    case 'home-all-due': homeAllDue = true; renderHome(); break;
-    case 'go-tasks': taskScope = 'mine'; switchTab('tasks'); break;
+    case 'home-tasks': taskScope = 'mine'; taskGroup = el.dataset.id; taskFilter = { client: '', site: '', priority: '' }; switchTab('tasks'); break;
+    case 'task-group-clear': taskGroup = ''; renderTasks(); break;
+    case 'open-home-list': openScreen({ kind: 'home-list', id: el.dataset.id }); break;
+    case 'device-group': deviceOpen[el.dataset.key] = el.getAttribute('aria-expanded') !== 'true'; renderDevices(); break;
     case 'task-scope': taskScope = el.dataset.value; renderTasks(); break;
     case 'task-everyone': taskScope = 'all'; renderTasks(); break;
     case 'task-filter': openTaskFilter(); break;
@@ -2940,7 +2987,8 @@ document.addEventListener('click', function(e) {
     case 'open-device': openScreen({ kind: 'device', id: el.dataset.id, type: el.dataset.type }); break;
     case 'open-more': openScreen({ kind: el.dataset.id }); break;
     case 'open-library': openScreen({ kind: 'library-item', id: el.dataset.id }); break;
-    case 'reload-list': loadList(topScreen().kind); renderScreen(); break;
+    case 'reload-list': loadList(topScreen().kind === 'stock' ? stockKind(topScreen()) : topScreen().kind); renderScreen(); break;
+    case 'stock-loc': topScreen().drafts.loc = el.dataset.value; loadList(stockKind(topScreen())); renderScreen(); break;
     case 'task-save-notes': saveTaskNotes(); break;
     case 'task-comment': addTaskComment(el); break;
     case 'mention': insertMention(el.dataset.name); break;
@@ -2956,8 +3004,6 @@ document.addEventListener('click', function(e) {
     case 'open-inst-device': openInstallDevice(el.dataset.id); break;
     case 'inst-status': pickInstStatus(topSheet('inst-device').layer, el.dataset.value); break;
     case 'inst-save': saveInstallDevice(el); break;
-    case 'send-cams': openSendSheet(); break;
-    case 'send-cams-confirm': sendToCams(el); break;
     case 'install': startInstall(); break;
     case 'install-dismiss': dismissInstallCard(); break;
     case 'tour-replay': startFieldTour(true); break;
@@ -2982,7 +3028,8 @@ document.addEventListener('input', function(e) {
     s.drafts[t.dataset.draft] = t.value;
     if (t.dataset.draft === 'notes') document.getElementById('save-notes').hidden = t.value === (findTask(s.id) || {}).notes;
     if (t.dataset.draft === 'comment') showMentions(t);
-    if (t.dataset.draft === 'search') document.getElementById('library-rows').innerHTML = libraryRows(s);
+    if (t.dataset.draft === 'search' && s.kind === 'library') document.getElementById('library-rows').innerHTML = libraryRows(s);
+    if (t.dataset.draft === 'search' && s.kind === 'stock') document.getElementById('stock-rows').innerHTML = stockRows(s);
     return;
   }
   var render = { 'device-search': renderDevices, 'inst-search': renderInstall }[t.id];
